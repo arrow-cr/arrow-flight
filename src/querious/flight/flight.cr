@@ -764,77 +764,213 @@ module Querious
       private alias StreamEvent = Bytes | StreamTrailer | Exception
 
       private class StreamReceiver
-        getter channel : Channel(StreamEvent)
         getter decoder : H2Grpc::GrpcMessageDecoder
-        property grpc_status : String = "0"
+        property grpc_status : String? = nil
         property grpc_message : String = ""
+        property on_window_update : Proc(UInt32, Nil)? = nil
 
-        @closed = Atomic(Bool).new(false)
+        @mutex = Mutex.new
+        @queue = Deque({StreamEvent, UInt32}).new
+        @notify = Channel(Nil).new(1)
+        @closed = false
+        @pending_partial_bytes : UInt32 = 0_u32
+        @consumed_unacked_bytes : UInt32 = 0_u32
+        @window_threshold : UInt32
 
         def initialize(
           capacity : Int32,
           max_message_bytes : Int32,
           max_decompressed_bytes : Int32,
+          initial_window : UInt32 = H2Grpc::DEFAULT_LOCAL_WINDOW,
+          @on_window_update : Proc(UInt32, Nil)? = nil,
         )
-          @channel = Channel(StreamEvent).new(capacity)
+          _ = capacity
           @decoder = H2Grpc::GrpcMessageDecoder.new(
             max_message_bytes: max_message_bytes,
             max_decompressed_bytes: max_decompressed_bytes,
           )
+          @window_threshold = Math.max(1_u32, initial_window // 2_u32)
         end
 
         def closed? : Bool
-          @closed.get
+          @mutex.synchronize { @closed }
         end
 
-        def send_event(ev : StreamEvent) : Bool
-          return false if @closed.get
-          begin
-            @channel.send(ev)
+        def send_event(ev : StreamEvent, wire_bytes : UInt32 = 0_u32) : Bool
+          @mutex.synchronize do
+            return false if @closed
+            @queue << {ev, wire_bytes}
+            signal_locked
             true
-          rescue Channel::ClosedError
-            false
+          end
+        end
+
+        # Decodes DATA frame payload and enqueues any completed messages without
+        # ever blocking the HTTP/2 reader fiber. Per-stream WINDOW_UPDATE is held
+        # back until the consumer drains queued messages via `#receive?`, except
+        # when the queue is empty and a single multi-frame gRPC message is still
+        # accumulating past the flow-control threshold.
+        def push_data_frame(raw_frame_len : UInt32, data : Bytes, end_stream : Bool) : Bool
+          msgs = [] of Bytes
+          unless data.empty?
+            @decoder.push(data)
+            @decoder.each_message { |m| msgs << m }
+          end
+
+          window_inc = 0_u32
+          ok = @mutex.synchronize do
+            return false if @closed
+
+            if raw_frame_len > 0_u32
+              @pending_partial_bytes &+= raw_frame_len
+            end
+
+            unless msgs.empty?
+              total_wire = @pending_partial_bytes
+              @pending_partial_bytes = 0_u32
+              per_msg = total_wire // msgs.size.to_u32
+              rem = total_wire % msgs.size.to_u32
+              msgs.each_with_index do |m, idx|
+                w = idx == msgs.size - 1 ? (per_msg + rem) : per_msg
+                @queue << {m.as(StreamEvent), w}
+              end
+              signal_locked
+            end
+
+            if end_stream
+              @closed = true
+              @pending_partial_bytes = 0_u32
+              @consumed_unacked_bytes = 0_u32
+              if st = @grpc_status
+                @queue << {StreamTrailer.new(st, @grpc_message).as(StreamEvent), 0_u32}
+              end
+              signal_locked
+            elsif @queue.empty? && (@consumed_unacked_bytes + @pending_partial_bytes) >= @window_threshold
+              window_inc = @consumed_unacked_bytes + @pending_partial_bytes
+              @consumed_unacked_bytes = 0_u32
+              @pending_partial_bytes = 0_u32
+            end
+
+            true
+          end
+
+          if window_inc > 0_u32
+            @on_window_update.try(&.call(window_inc))
+          end
+          ok
+        end
+
+        def receive?(timeout : Time::Span? = nil) : StreamEvent?
+          deadline = timeout.try { |t| Time.instant + t }
+
+          loop do
+            ev : StreamEvent? = nil
+            found = false
+            done = false
+            window_inc = 0_u32
+
+            @mutex.synchronize do
+              if item = @queue.shift?
+                ev, wire_bytes = item
+                found = true
+                if !@closed && wire_bytes > 0_u32
+                  @consumed_unacked_bytes &+= wire_bytes
+                  if @consumed_unacked_bytes >= @window_threshold
+                    window_inc = @consumed_unacked_bytes
+                    @consumed_unacked_bytes = 0_u32
+                  end
+                end
+              elsif @closed
+                done = true
+              else
+                total_pending = @consumed_unacked_bytes + @pending_partial_bytes
+                if total_pending >= @window_threshold
+                  window_inc = total_pending
+                  @consumed_unacked_bytes = 0_u32
+                  @pending_partial_bytes = 0_u32
+                end
+              end
+            end
+
+            if window_inc > 0_u32
+              @on_window_update.try(&.call(window_inc))
+            end
+
+            return ev if found
+            return nil if done
+
+            if dl = deadline
+              rem = dl - Time.instant
+              if rem <= Time::Span.zero
+                raise IO::TimeoutError.new("Flight stream read timed out")
+              end
+              select
+              when @notify.receive
+              when timeout(rem)
+                raise IO::TimeoutError.new("Flight stream read timed out")
+              end
+            else
+              @notify.receive
+            end
           end
         end
 
         def finish(status : String? = nil, message : String? = nil) : Nil
-          st = status || @grpc_status
-          msg = message || @grpc_message
-          return if @closed.swap(true)
-          begin
-            @channel.send(StreamTrailer.new(st, msg))
-          rescue Channel::ClosedError
-          ensure
-            @channel.close
+          @mutex.synchronize do
+            return if @closed
+            @closed = true
+            @pending_partial_bytes = 0_u32
+            @consumed_unacked_bytes = 0_u32
+            st = status || @grpc_status
+            msg = message || @grpc_message
+            if st
+              @queue << {StreamTrailer.new(st, msg).as(StreamEvent), 0_u32}
+            end
+            signal_locked
           end
         end
 
         def fail(ex : Exception) : Nil
-          return if @closed.swap(true)
-          begin
-            @channel.send(ex)
-          rescue Channel::ClosedError
-          ensure
-            @channel.close
+          @mutex.synchronize do
+            return if @closed
+            @closed = true
+            @pending_partial_bytes = 0_u32
+            @consumed_unacked_bytes = 0_u32
+            @queue << {ex.as(StreamEvent), 0_u32}
+            signal_locked
           end
         end
 
         def cancel_and_drain : Nil
-          @closed.set(true)
-          @channel.close
-          loop do
-            begin
-              @channel.receive
-            rescue Channel::ClosedError
-              break
-            end
+          @mutex.synchronize do
+            @closed = true
+            @queue.clear
+            @pending_partial_bytes = 0_u32
+            @consumed_unacked_bytes = 0_u32
+            signal_locked
           end
+        end
+
+        private def signal_locked : Nil
+          select
+          when @notify.send(nil)
+          else
+          end
+        end
+      end
+
+      @@tls_alpn_mutex = Mutex.new
+
+      protected def self.configure_tls_alpn(tls_ctx : OpenSSL::SSL::Context::Client) : Nil
+        @@tls_alpn_mutex.synchronize do
+          tls_ctx.alpn_protocol = "h2"
         end
       end
 
       getter auth_token : String?
       getter headers : Hash(String, String)
       getter compression : String?
+      getter read_timeout : Time::Span?
       getter max_message_bytes : Int32
       getter max_decompressed_bytes : Int32
       getter max_frame_size : UInt32
@@ -866,21 +1002,26 @@ module Querious
         initial_window : UInt32 = H2Grpc::DEFAULT_LOCAL_WINDOW,
         max_frame_size : UInt32 = H2Grpc::DEFAULT_MAX_FRAME_SIZE,
         stream_channel_capacity : Int32 = 16,
+        configure_alpn : Bool = true,
       ) : FlightClient
         tcp = TCPSocket.new(host, port, connect_timeout: read_timeout)
         tcp.tcp_nodelay = true
-        tcp.read_timeout = read_timeout if read_timeout
         tcp.write_timeout = write_timeout if write_timeout
 
         if tls_ctx = tls_context
-          tls_ctx.alpn_protocol = "h2"
+          configure_tls_alpn(tls_ctx) if configure_alpn
+          tcp.read_timeout = read_timeout if read_timeout
           ssl = OpenSSL::SSL::Socket::Client.new(tcp, tls_ctx, hostname: host)
+          # Enforce read_timeout per-stream in StreamReceiver rather than on the
+          # shared multiplexed TCP socket so one timed-out stream never kills sibling streams.
+          tcp.read_timeout = nil
           new(
             ssl,
             raw_socket: tcp,
             scheme: "https",
             auth_token: auth_token,
             headers: headers,
+            read_timeout: read_timeout,
             write_timeout: write_timeout,
             compression: compression,
             max_message_bytes: max_message_bytes,
@@ -896,6 +1037,7 @@ module Querious
             scheme: "http",
             auth_token: auth_token,
             headers: headers,
+            read_timeout: read_timeout,
             write_timeout: write_timeout,
             compression: compression,
             max_message_bytes: max_message_bytes,
@@ -913,6 +1055,7 @@ module Querious
         @scheme : String = "http",
         @auth_token : String? = nil,
         headers : Hash(String, String) = {} of String => String,
+        @read_timeout : Time::Span? = nil,
         write_timeout : Time::Span? = nil,
         @compression : String? = nil,
         @max_message_bytes : Int32 = H2Grpc::DEFAULT_MAX_MESSAGE_BYTES,
@@ -979,12 +1122,18 @@ module Querious
         begin
           @writer.write_grpc_message(sid, ticket.to_proto, end_stream: true, compression: @compression)
         rescue ex
-          cleanup_stream(sid, receiver)
+          cancel_stream(sid, receiver)
           on_close.try(&.call)
           raise ex
         end
 
-        first_event = receiver.channel.receive?
+        first_event = begin
+          receiver.receive?(@read_timeout)
+        rescue ex
+          cancel_stream(sid, receiver)
+          on_close.try(&.call)
+          raise ex
+        end
         case first_event
         when Bytes
           first = FlightData.from_proto(first_event)
@@ -1042,7 +1191,7 @@ module Querious
           @writer.write_data(sid, Bytes.empty, end_stream: true)
           collect_stream_messages(PATH_DO_PUT, sid, receiver).map { |b| PutResult.from_proto(b) }
         rescue ex
-          cleanup_stream(sid, receiver)
+          cancel_stream(sid, receiver)
           raise ex
         end
       end
@@ -1057,10 +1206,10 @@ module Querious
       end
 
       protected def cancel_stream(sid : UInt32, receiver : StreamReceiver) : Nil
-        @streams_mutex.synchronize { @streams.delete(sid) }
+        existed = @streams_mutex.synchronize { @streams.delete(sid) != nil }
         receiver.cancel_and_drain
         @writer.finish_stream(sid)
-        unless @closed.get
+        if existed && !@closed.get
           @writer.write_rst_stream(sid, H2Grpc::ERR_CANCEL) rescue nil
         end
       end
@@ -1113,7 +1262,12 @@ module Querious
       ) : {UInt32, StreamReceiver}
         raise IO::Error.new("FlightClient connection is closed") if @closed.get
         encoded_hdrs = H2Grpc::Hpack.encode_headers(build_request_headers(path, extra_headers))
-        receiver = StreamReceiver.new(@stream_channel_capacity, @max_message_bytes, @max_decompressed_bytes)
+        receiver = StreamReceiver.new(
+          @stream_channel_capacity,
+          @max_message_bytes,
+          @max_decompressed_bytes,
+          initial_window: @initial_window,
+        )
 
         # Allocate stream ID and transmit opening HEADERS atomically under
         # `@stream_id_mutex` so client-initiated HTTP/2 stream IDs arrive on the
@@ -1123,6 +1277,12 @@ module Querious
           raise IO::Error.new("FlightClient connection is closed") if @closed.get
           s = @next_stream_id
           @next_stream_id += 2_u32
+          receiver.on_window_update = ->(inc : UInt32) do
+            unless @closed.get
+              @writer.write_window_update(s, inc) rescue nil
+            end
+            nil
+          end
           @streams_mutex.synchronize { @streams[s] = receiver }
           @writer.register_stream(s)
           begin
@@ -1161,7 +1321,7 @@ module Querious
 
           collect_stream_messages(path, sid, receiver)
         rescue ex
-          cleanup_stream(sid, receiver)
+          cancel_stream(sid, receiver)
           raise ex
         end
       end
@@ -1173,7 +1333,7 @@ module Querious
       ) : Array(Bytes)
         responses = [] of Bytes
         loop do
-          ev = receiver.channel.receive?
+          ev = receiver.receive?(@read_timeout)
           case ev
           when Bytes
             responses << ev
@@ -1256,22 +1416,16 @@ module Querious
                 end
               when H2Grpc::FRAME_DATA
                 if frame.payload.size > 0
+                  # Immediately replenish connection-level window (stream 0) so
+                  # sibling multiplexed streams never stall; per-stream WINDOW_UPDATE
+                  # is held back inside StreamReceiver until the consumer drains messages.
                   @writer.write_window_update(0_u32, frame.payload.size.to_u32)
-                  @writer.write_window_update(frame.stream_id, frame.payload.size.to_u32)
                 end
                 if rec = @streams_mutex.synchronize { @streams[frame.stream_id]? }
                   begin
-                    if frame.payload.size > 0
-                      data = H2Grpc.strip_data_payload(frame)
-                      rec.decoder.push(data)
-                      rec.decoder.each_message do |m|
-                        break unless rec.send_event(m)
-                      end
-                    end
-                    if frame.end_stream?
-                      @streams_mutex.synchronize { @streams.delete(frame.stream_id) }
-                      rec.finish
-                    end
+                    data = frame.payload.size > 0 ? H2Grpc.strip_data_payload(frame) : Bytes.empty
+                    @streams_mutex.synchronize { @streams.delete(frame.stream_id) } if frame.end_stream?
+                    rec.push_data_frame(frame.payload.size.to_u32, data, frame.end_stream?)
                   rescue ex
                     @streams_mutex.synchronize { @streams.delete(frame.stream_id) }
                     rec.fail(ex)
@@ -1361,7 +1515,13 @@ module Querious
           end
 
           loop do
-            ev = @receiver.channel.receive?
+            ev = begin
+              @receiver.receive?(@client.read_timeout)
+            rescue ex
+              @finished = true
+              close_internal(cancelled: true)
+              raise ex
+            end
             case ev
             when Bytes
               fd = FlightData.from_proto(ev)
@@ -1389,7 +1549,7 @@ module Querious
               @finished = true
               @client.finish_stream_local(@stream_id)
               close_internal(cancelled: false)
-              return EndOfStream.new
+              raise Error.new("Flight stream closed unexpectedly without trailer")
             end
           end
         end
@@ -1469,6 +1629,9 @@ module Querious
         raise ArgumentError.new("max_per_endpoint must be >= 1") if @max_per_endpoint < 1
         raise ArgumentError.new("max_streams_per_conn must be >= 1") if @max_streams_per_conn < 1
         @headers = headers.dup
+        if tls_ctx = @tls_context
+          FlightClient.configure_tls_alpn(tls_ctx)
+        end
       end
 
       # Acquires a stream slot on a healthy multiplexed `FlightClient` for `(host, port)`,
@@ -1523,6 +1686,13 @@ module Querious
           result = yield entry.client
           release_once(key, entry, released)
           result
+        rescue ex : IO::TimeoutError
+          if entry.client.healthy?
+            release_once(key, entry, released)
+          else
+            evict_broken_once(key, entry, released)
+          end
+          raise ex
         rescue ex : IO::Error | OpenSSL::SSL::Error
           evict_broken_once(key, entry, released)
           if reused && !@closed.get
@@ -1532,6 +1702,13 @@ module Querious
               result = yield fresh.client
               release_once(key, fresh, fresh_rel)
               return result
+            rescue retry_ex : IO::TimeoutError
+              if fresh.client.healthy?
+                release_once(key, fresh, fresh_rel)
+              else
+                evict_broken_once(key, fresh, fresh_rel)
+              end
+              raise retry_ex
             rescue retry_ex : IO::Error | OpenSSL::SSL::Error
               evict_broken_once(key, fresh, fresh_rel)
               raise retry_ex
@@ -1555,6 +1732,16 @@ module Querious
                 result = yield fresh.client
                 release_once(key, fresh, fresh_rel)
                 return result
+              rescue retry_ex : IO::TimeoutError
+                if fresh.client.healthy?
+                  release_once(key, fresh, fresh_rel)
+                else
+                  evict_broken_once(key, fresh, fresh_rel)
+                end
+                raise retry_ex
+              rescue retry_ex : IO::Error | OpenSSL::SSL::Error
+                evict_broken_once(key, fresh, fresh_rel)
+                raise retry_ex
               rescue retry_ex
                 if fresh.client.healthy?
                   release_once(key, fresh, fresh_rel)
@@ -1591,6 +1778,13 @@ module Querious
 
         begin
           entry.client.do_get(ticket, pool, headers: headers, on_close: return_cb)
+        rescue ex : IO::TimeoutError
+          if entry.client.healthy?
+            release_once(key, entry, released)
+          else
+            evict_broken_once(key, entry, released)
+          end
+          raise ex
         rescue ex : IO::Error | OpenSSL::SSL::Error
           evict_broken_once(key, entry, released)
           if reused && !@closed.get
@@ -1704,6 +1898,16 @@ module Querious
         end
         begin
           fresh.client.do_get(ticket, pool, headers: headers, on_close: fresh_cb)
+        rescue retry_ex : IO::TimeoutError
+          if fresh.client.healthy?
+            release_once(key, fresh, fresh_rel)
+          else
+            evict_broken_once(key, fresh, fresh_rel)
+          end
+          raise retry_ex
+        rescue retry_ex : IO::Error | OpenSSL::SSL::Error
+          evict_broken_once(key, fresh, fresh_rel)
+          raise retry_ex
         rescue retry_ex
           if fresh.client.healthy?
             release_once(key, fresh, fresh_rel)
@@ -1750,6 +1954,11 @@ module Querious
         dial_mtx = @mutex.synchronize { @dial_mutexes[key] ||= Mutex.new }
         dial_mtx.synchronize do
           raise Error.new("FlightClientPool is closed") if @closed.get
+          stale = [] of FlightClient
+          rechecked = @mutex.synchronize { pick_available_locked(key, stale) }
+          stale.each(&.close) unless stale.empty?
+          return rechecked if rechecked
+
           dial_and_register_locked_dial(host, port, key)
         end
       end
@@ -1758,6 +1967,8 @@ module Querious
         client = connect_new(host, port)
         entry = PooledConnection.new(client, initial_streams: 1, last_used: Time.instant)
         should_close = false
+        fallback : PooledConnection? = nil
+        stale = [] of FlightClient
 
         @mutex.synchronize do
           if @closed.get
@@ -1765,12 +1976,25 @@ module Querious
             should_close = true
           else
             list = @conns[key] ||= [] of PooledConnection
-            list << entry
+            if list.size >= @max_per_endpoint
+              fallback = pick_available_locked(key, stale)
+              if fallback
+                entry.evicted = true
+                should_close = true
+              else
+                list << entry
+              end
+            else
+              list << entry
+            end
           end
         end
 
+        stale.each(&.close) unless stale.empty?
+
         if should_close
           client.close
+          return fallback if fallback
           raise Error.new("FlightClientPool is closed")
         end
 
@@ -1866,9 +2090,11 @@ module Querious
       end
 
       private def decrement_active_streams(entry : PooledConnection) : Nil
-        prev = entry.active_streams.sub(1)
-        if prev <= 0
-          entry.active_streams.set(0)
+        loop do
+          cur = entry.active_streams.get
+          return if cur <= 0
+          _, ok = entry.active_streams.compare_and_set(cur, cur - 1)
+          return if ok
         end
       end
 
@@ -1882,6 +2108,7 @@ module Querious
           read_timeout: @read_timeout,
           write_timeout: @write_timeout,
           compression: @compression,
+          configure_alpn: false,
         )
       end
     end

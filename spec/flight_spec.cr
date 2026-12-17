@@ -896,5 +896,303 @@ describe "Querious Arrow Flight HTTP/2 gRPC Server & Client" do
         end
       end
     end
+
+    it "applies per-stream backpressure without deadlocking sibling multiplexed streams or large messages" do
+      with_checked_pool do |server_pool|
+        with_checked_pool do |client_pool|
+          ctx = Fiber::ExecutionContext::Parallel.new("flight-rg3-mux-bp", maximum: 4)
+          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: server_pool, execution_context: ctx))
+
+          schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+            Querious::Columnar::Field.new("payload", Querious::Columnar::DataType.utf8_view, nullable: false),
+          ])
+          # 48 batches (~3.5 KiB each) -> well above an 8 KiB per-stream window & tiny channel capacity
+          pad = "x" * 256
+          batches_in = (0...48).map do |b_idx|
+            ids = Array(Int64).new(12) { |r| (b_idx * 12 + r).to_i64 }
+            strs = Array(String).new(12) { |r| "#{b_idx}-#{r}-#{pad}" }
+            Querious::Columnar::RecordBatch.new(schema, [
+              Querious::Columnar::Int64Array.from_values(ids, pool: server_pool),
+              Querious::Columnar::Utf8ViewArray.from_values(strs, pool: server_pool),
+            ] of Querious::Columnar::ColumnArray)
+          end
+          tbl = session.register_batches("big_stream", schema, batches_in)
+
+          service = Querious::Flight::QueriousFlightService.new(session)
+          # Also register a single large (> initial_window) action payload
+          large_payload = "Z" * 24_576
+          service.register_action("large_msg") { |_| [Querious::Flight::ActionResult.new(large_payload.to_slice)] }
+
+          server = Querious::Flight::FlightServer.new(
+            service,
+            host: "127.0.0.1",
+            port: 0,
+            pool: server_pool,
+            exec_ctx: ctx,
+            max_concurrent_streams: 64_u32,
+          )
+          server.start
+
+          # Tiny 8 KiB per-stream initial_window so paused stream hits RFC 7540 per-stream backpressure
+          client = Querious::Flight::FlightClient.connect(
+            "127.0.0.1",
+            server.port,
+            initial_window: 8_192_u32,
+            stream_channel_capacity: 2,
+          )
+          begin
+            # 1. Open slow/paused DoGet stream on big_stream; do NOT drain it yet!
+            paused_stream = client.do_get(Querious::Flight::Ticket.new("table:big_stream"), client_pool)
+            begin
+              # Give server time to fill paused_stream's 8 KiB window and pause on per-stream flow control
+              sleep 40.milliseconds
+
+              # 2. Sibling RPCs on the EXACT SAME TCP connection must complete immediately without deadlock!
+              5.times do
+                health = client.do_action(Querious::Flight::Action.new("health"))
+                String.new(health[0].body).should eq("ok")
+              end
+
+              # 3. Single gRPC message > initial_window (24 KiB > 8 KiB) must also succeed without deadlock!
+              big_res = client.do_action(Querious::Flight::Action.new("large_msg"))
+              String.new(big_res[0].body).should eq(large_payload)
+
+              # 4. Now drain the paused stream: per-stream WINDOW_UPDATE resumes server and delivers all 48*12=576 rows!
+              total_rows = 0_i64
+              drained = paused_stream.collect_batches
+              begin
+                drained.each { |b| total_rows += b.row_count }
+              ensure
+                drained.each(&.release)
+              end
+              total_rows.should eq(48_i64 * 12_i64)
+            ensure
+              paused_stream.close
+            end
+          ensure
+            client.close
+            server.stop
+            tbl.release
+          end
+        end
+      end
+    end
+
+    it "keeps shared multiplexed FlightClient alive on IO::TimeoutError and enforces single-flight max_per_endpoint on burst reconnects" do
+      with_checked_pool do |server_pool|
+        with_checked_pool do |client_pool|
+          ctx = Fiber::ExecutionContext::Parallel.new("flight-rg3-pool", maximum: 4)
+          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: server_pool, execution_context: ctx))
+          service = Querious::Flight::QueriousFlightService.new(session)
+
+          hang_gate = Channel(Nil).new(1)
+          service.register_action("hang") do |_|
+            select
+            when hang_gate.receive?
+            when timeout(500.milliseconds)
+            end
+            [Querious::Flight::ActionResult.new("late".to_slice)]
+          end
+          service.register_action("medium") do |_|
+            sleep 30.milliseconds
+            [Querious::Flight::ActionResult.new("med_ok".to_slice)]
+          end
+
+          server = Querious::Flight::FlightServer.new(
+            service,
+            host: "127.0.0.1",
+            port: 0,
+            pool: server_pool,
+            exec_ctx: ctx,
+            max_concurrent_streams: 128_u32,
+          )
+          server.start
+
+          pool = Querious::Flight::FlightClientPool.new(
+            max_per_endpoint: 2,
+            max_streams_per_conn: 64,
+            read_timeout: 80.milliseconds,
+            idle_timeout: 10.seconds,
+          )
+          begin
+            # Establish 1 pooled connection
+            ok1 = pool.with_client("127.0.0.1", server.port) do |c|
+              String.new(c.do_action(Querious::Flight::Action.new("health"))[0].body)
+            end
+            ok1.should eq("ok")
+            server.total_connections.should eq(1_i64)
+
+            # Run a timing-out RPC concurrently with a healthy RPC on the SAME pooled connection
+            med_ch = Channel(String | Exception).new(1)
+            ctx.spawn do
+              begin
+                res = pool.with_client("127.0.0.1", server.port) do |c|
+                  String.new(c.do_action(Querious::Flight::Action.new("medium"))[0].body)
+                end
+                med_ch.send(res)
+              rescue ex
+                med_ch.send(ex)
+              end
+            end
+
+            expect_raises(IO::TimeoutError) do
+              pool.with_client("127.0.0.1", server.port) do |c|
+                c.do_action(Querious::Flight::Action.new("hang"))
+              end
+            end
+
+            # Sibling healthy RPC succeeded and shared FlightClient was NOT evicted/closed!
+            med_ch.receive.should eq("med_ok")
+            pool.connection_count("127.0.0.1", server.port).should eq(1)
+            server.total_connections.should eq(1_i64)
+            pool.active_stream_count("127.0.0.1", server.port).should eq(0)
+
+            # Subsequent RPC reuses that exact same connection
+            ok2 = pool.with_client("127.0.0.1", server.port) do |c|
+              String.new(c.do_action(Querious::Flight::Action.new("health"))[0].body)
+            end
+            ok2.should eq("ok")
+            server.total_connections.should eq(1_i64)
+          ensure
+            hang_gate.close rescue nil
+            pool.close
+            server.stop
+          end
+
+          # Burst reconnect test: server closes idle socket -> 32 concurrent retries must single-flight dial (NOT 32 sockets!)
+          short_idle_server = Querious::Flight::FlightServer.new(
+            service,
+            host: "127.0.0.1",
+            port: 0,
+            pool: server_pool,
+            exec_ctx: ctx,
+            idle_timeout: 50.milliseconds,
+            max_concurrent_streams: 128_u32,
+          )
+          short_idle_server.start
+
+          burst_pool = Querious::Flight::FlightClientPool.new(
+            max_per_endpoint: 2,
+            max_streams_per_conn: 64,
+            idle_timeout: 10.seconds,
+          )
+          begin
+            # Warm 1 connection
+            burst_pool.with_client("127.0.0.1", short_idle_server.port) do |c|
+              String.new(c.do_action(Querious::Flight::Action.new("health"))[0].body).should eq("ok")
+            end
+            short_idle_server.total_connections.should eq(1_i64)
+
+            # Wait for server to close idle connection
+            sleep 90.milliseconds
+
+            # Burst 32 concurrent RPCs hitting the stale connection -> reconnect single-flight must stay <= max_per_endpoint!
+            n = 32
+            done = Channel(String | Exception).new(n)
+            n.times do
+              ctx.spawn do
+                begin
+                  res = burst_pool.with_client("127.0.0.1", short_idle_server.port) do |c|
+                    String.new(c.do_action(Querious::Flight::Action.new("health"))[0].body)
+                  end
+                  done.send(res)
+                rescue ex
+                  done.send(ex)
+                end
+              end
+            end
+
+            n.times do
+              done.receive.should eq("ok")
+            end
+            burst_pool.connection_count("127.0.0.1", short_idle_server.port).should be <= 2
+            short_idle_server.total_connections.should be <= 3_i64
+            burst_pool.active_stream_count("127.0.0.1", short_idle_server.port).should eq(0)
+          ensure
+            burst_pool.close
+            short_idle_server.stop
+          end
+        end
+      end
+    end
+
+    it "raises Error instead of returning silent EndOfStream when a DoGet stream closes without a StreamTrailer" do
+      with_checked_pool do |pool|
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        batch = Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Int64Array.from_values([1_i64, 2_i64], pool: pool),
+        ] of Querious::Columnar::ColumnArray)
+        schema_fd = Querious::Flight::FlightData.new(data_header: Querious::Flight::WireCodec.encode_schema(schema)).to_proto
+        batch_fd = Querious::Flight::FlightData.new(data_body: Querious::Flight::WireCodec.encode_batch(batch, pool)).to_proto
+        batch.release
+
+        tcp_server = TCPServer.new("127.0.0.1", 0)
+        port = tcp_server.local_address.port
+        srv_done = Channel(Nil).new(1)
+
+        spawn do
+          begin
+            if sock = tcp_server.accept?
+              begin
+                preface = Bytes.new(Querious::Flight::H2Grpc::PREFACE.size)
+                sock.read_fully(preface)
+                Querious::Flight::H2Grpc.write_settings(sock)
+
+                # Wait for stream 1 request END_STREAM
+                loop do
+                  f = Querious::Flight::H2Grpc.read_frame(sock)
+                  break unless f
+                  if f.type == Querious::Flight::H2Grpc::FRAME_SETTINGS && !f.ack?
+                    Querious::Flight::H2Grpc.write_settings_ack(sock)
+                  elsif f.stream_id == 1_u32 && f.end_stream?
+                    # Send response HEADERS WITHOUT grpc-status
+                    hdrs = Querious::Flight::H2Grpc::Hpack.encode_headers([
+                      {":status", "200"},
+                      {"content-type", "application/grpc"},
+                    ])
+                    Querious::Flight::H2Grpc.write_frame(sock, Querious::Flight::H2Grpc::FRAME_HEADERS, Querious::Flight::H2Grpc::FLAG_END_HEADERS, 1_u32, hdrs)
+                    # Send schema FlightData
+                    Querious::Flight::H2Grpc.write_grpc_message(sock, 1_u32, schema_fd, end_stream: false)
+                    # Send 1 batch FlightData WITH END_STREAM and NO grpc-status trailer!
+                    Querious::Flight::H2Grpc.write_grpc_message(sock, 1_u32, batch_fd, end_stream: true)
+                    break
+                  end
+                end
+                sleep 100.milliseconds
+              ensure
+                sock.close rescue nil
+              end
+            end
+          rescue
+          ensure
+            srv_done.send(nil)
+          end
+        end
+
+        client = Querious::Flight::FlightClient.connect("127.0.0.1", port)
+        begin
+          stream = client.do_get(Querious::Flight::Ticket.new("sql:SELECT 1"), pool)
+          begin
+            msg1 = stream.next_message.as(Querious::Columnar::RecordBatch)
+            msg1.row_count.should eq(2)
+            msg1.release
+
+            # Next message MUST raise instead of silently returning EndOfStream!
+            expect_raises(Querious::Error, /closed unexpectedly without trailer/) do
+              stream.next_message
+            end
+          ensure
+            stream.close
+          end
+        ensure
+          client.close
+          tcp_server.close rescue nil
+          srv_done.receive?
+        end
+      end
+    end
   end
 end
