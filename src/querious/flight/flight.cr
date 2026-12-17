@@ -255,6 +255,11 @@ module Querious
       @auth_context_handler : Proc(Hash(String, String), AuthContext?)?
       @sockets_mutex = Mutex.new
       @active_sockets = Set(TCPSocket).new
+      @total_connections = Atomic(Int64).new(0_i64)
+
+      def total_connections : Int64
+        @total_connections.get
+      end
 
       def initialize(
         @service : FlightService,
@@ -335,6 +340,7 @@ module Querious
       end
 
       private def handle_connection(raw_socket : TCPSocket) : Nil
+        @total_connections.add(1_i64)
         @sockets_mutex.synchronize { @active_sockets.add(raw_socket) }
         raw_socket.tcp_nodelay = true
         raw_socket.write_timeout = @write_timeout if @write_timeout
@@ -1106,17 +1112,26 @@ module Querious
         extra_headers : Hash(String, String)?,
       ) : {UInt32, StreamReceiver}
         raise IO::Error.new("FlightClient connection is closed") if @closed.get
-        sid = next_stream_id
+        encoded_hdrs = H2Grpc::Hpack.encode_headers(build_request_headers(path, extra_headers))
         receiver = StreamReceiver.new(@stream_channel_capacity, @max_message_bytes, @max_decompressed_bytes)
-        @streams_mutex.synchronize { @streams[sid] = receiver }
-        @writer.register_stream(sid)
 
-        begin
-          encoded_hdrs = H2Grpc::Hpack.encode_headers(build_request_headers(path, extra_headers))
-          @writer.write_headers(sid, encoded_hdrs, end_stream: false)
-        rescue ex
-          cleanup_stream(sid, receiver)
-          raise ex
+        # Allocate stream ID and transmit opening HEADERS atomically under
+        # `@stream_id_mutex` so client-initiated HTTP/2 stream IDs arrive on the
+        # wire in strictly increasing order (RFC 7540 Section 5.1.1) even under
+        # high-concurrency multi-threaded multiplexing.
+        sid = @stream_id_mutex.synchronize do
+          raise IO::Error.new("FlightClient connection is closed") if @closed.get
+          s = @next_stream_id
+          @next_stream_id += 2_u32
+          @streams_mutex.synchronize { @streams[s] = receiver }
+          @writer.register_stream(s)
+          begin
+            @writer.write_headers(s, encoded_hdrs, end_stream: false)
+          rescue ex
+            cleanup_stream(s, receiver)
+            raise ex
+          end
+          s
         end
 
         {sid, receiver}
@@ -1399,18 +1414,34 @@ module Querious
       end
     end
 
-    # Thread-safe per-endpoint connection pool for `FlightClient` with idle
-    # eviction and automatic reconnect on broken sockets.
+    # Thread-safe per-endpoint HTTP/2 multiplexed connection pool for `FlightClient`.
+    #
+    # Shares persistent HTTP/2 connections per `(host, port)` across up to
+    # `max_streams_per_conn` concurrent RPCs (tracking `active_streams` atomically
+    # per pooled connection), opening additional TCP connections only when all
+    # existing connections for that endpoint are at `max_streams_per_conn` (up to
+    # `max_per_endpoint`), with transparent single-retry reconnect on broken sockets
+    # and idle eviction after `idle_timeout`.
     class FlightClientPool
-      private struct PooledEntry
-        getter client : FlightClient
-        property last_used : Time::Instant
+      DEFAULT_MAX_STREAMS_PER_CONN = 64
 
-        def initialize(@client : FlightClient, @last_used : Time::Instant = Time.instant)
+      private class PooledConnection
+        getter client : FlightClient
+        getter active_streams : Atomic(Int32)
+        property last_used : Time::Instant
+        property evicted : Bool = false
+
+        def initialize(
+          @client : FlightClient,
+          initial_streams : Int32 = 0,
+          @last_used : Time::Instant = Time.instant,
+        )
+          @active_streams = Atomic(Int32).new(initial_streams)
         end
       end
 
       getter max_per_endpoint : Int32
+      getter max_streams_per_conn : Int32
       getter idle_timeout : Time::Span
       getter tls_context : OpenSSL::SSL::Context::Client?
       getter auth_token : String?
@@ -1420,7 +1451,8 @@ module Querious
       getter compression : String?
 
       @mutex = Mutex.new
-      @idle = {} of String => Deque(PooledEntry)
+      @conns = {} of String => Array(PooledConnection)
+      @dial_mutexes = {} of String => Mutex
       @closed = Atomic(Bool).new(false)
 
       def initialize(
@@ -1432,78 +1464,116 @@ module Querious
         @read_timeout : Time::Span? = nil,
         @write_timeout : Time::Span? = nil,
         @compression : String? = nil,
+        @max_streams_per_conn : Int32 = DEFAULT_MAX_STREAMS_PER_CONN,
       )
+        raise ArgumentError.new("max_per_endpoint must be >= 1") if @max_per_endpoint < 1
+        raise ArgumentError.new("max_streams_per_conn must be >= 1") if @max_streams_per_conn < 1
         @headers = headers.dup
       end
 
-      # Checks out a healthy `FlightClient` for `(host, port)`, reusing an idle
-      # pooled connection if available or opening a new connection.
+      # Acquires a stream slot on a healthy multiplexed `FlightClient` for `(host, port)`,
+      # reusing an existing pooled connection with available stream capacity or opening
+      # a new connection when needed. Pair with `#checkin` when finished.
       def checkout(host : String, port : Int32) : FlightClient
-        client, _ = checkout_with_origin(host, port)
-        client
+        entry, _ = acquire_connection(host, port)
+        entry.client
       end
 
-      # Returns a `FlightClient` to the pool (or closes it if unhealthy, pool is
-      # closed, or endpoint bucket is full).
+      # Releases a previously checked-out stream slot on `client` back to the pool
+      # (or closes `client` if unhealthy, pool is closed, or endpoint bucket is full).
       def checkin(host : String, port : Int32, client : FlightClient) : Nil
-        if @closed.get || !client.healthy?
-          client.close
-          return
-        end
-
         key = endpoint_key(host, port)
+        matched : PooledConnection? = nil
         to_close : FlightClient? = nil
+
         @mutex.synchronize do
-          if @closed.get
-            to_close = client
-          else
-            q = @idle[key] ||= Deque(PooledEntry).new
-            evict_expired_locked(q)
-            if q.size >= @max_per_endpoint
+          if list = @conns[key]?
+            matched = list.find { |e| e.client.same?(client) }
+          end
+
+          unless matched
+            if @closed.get || !client.healthy?
               to_close = client
             else
-              q.push(PooledEntry.new(client, Time.instant))
+              list = @conns[key] ||= [] of PooledConnection
+              if list.size >= @max_per_endpoint
+                to_close = client
+              else
+                list << PooledConnection.new(client, initial_streams: 0, last_used: Time.instant)
+              end
             end
           end
         end
-        to_close.try(&.close)
+
+        if entry = matched
+          release_entry(key, entry)
+        elsif c = to_close
+          c.close
+        end
       end
 
-      # Executes `block` with a pooled `FlightClient`. If a reused pooled
+      # Executes `block` over a multiplexed pooled `FlightClient`. If a reused pooled
       # connection fails with an `IO::Error` (e.g. peer closed idle socket),
       # transparently reconnects once and retries the block.
       def with_client(host : String, port : Int32, &block : FlightClient -> T) : T forall T
-        client, reused = checkout_with_origin(host, port)
+        key = endpoint_key(host, port)
+        entry, reused = acquire_connection(host, port)
+        released = Atomic(Bool).new(false)
         begin
-          result = yield client
-          checkin(host, port, client)
+          result = yield entry.client
+          release_once(key, entry, released)
           result
         rescue ex : IO::Error | OpenSSL::SSL::Error
-          client.close
+          evict_broken_once(key, entry, released)
           if reused && !@closed.get
-            fresh = connect_new(host, port)
+            fresh = dial_and_register(host, port)
+            fresh_rel = Atomic(Bool).new(false)
             begin
-              result = yield fresh
-              checkin(host, port, fresh)
+              result = yield fresh.client
+              release_once(key, fresh, fresh_rel)
               return result
+            rescue retry_ex : IO::Error | OpenSSL::SSL::Error
+              evict_broken_once(key, fresh, fresh_rel)
+              raise retry_ex
             rescue retry_ex
-              fresh.close
+              if fresh.client.healthy?
+                release_once(key, fresh, fresh_rel)
+              else
+                evict_broken_once(key, fresh, fresh_rel)
+              end
               raise retry_ex
             end
           end
           raise ex
         rescue ex
-          if client.healthy?
-            checkin(host, port, client)
+          if !entry.client.healthy?
+            evict_broken_once(key, entry, released)
+            if reused && !@closed.get
+              fresh = dial_and_register(host, port)
+              fresh_rel = Atomic(Bool).new(false)
+              begin
+                result = yield fresh.client
+                release_once(key, fresh, fresh_rel)
+                return result
+              rescue retry_ex
+                if fresh.client.healthy?
+                  release_once(key, fresh, fresh_rel)
+                else
+                  evict_broken_once(key, fresh, fresh_rel)
+                end
+                raise retry_ex
+              end
+            end
           else
-            client.close
+            release_once(key, entry, released)
           end
           raise ex
         end
       end
 
-      # Opens a streaming `do_get` using a pooled client and automatically returns
-      # the client to the pool when the returned `RecordBatchStream` is closed.
+      # Opens a streaming `do_get` multiplexed over a shared pooled HTTP/2 client
+      # and atomically decrements `active_streams` when the returned `RecordBatchStream`
+      # finishes or closes. Transparently reconnects once on a broken reused socket.
       def do_get(
         host : String,
         port : Int32,
@@ -1511,70 +1581,90 @@ module Querious
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
         headers : Hash(String, String)? = nil,
       ) : RecordBatchStream
-        client, reused = checkout_with_origin(host, port)
+        key = endpoint_key(host, port)
+        entry, reused = acquire_connection(host, port)
+        released = Atomic(Bool).new(false)
         return_cb = -> do
-          if client.healthy?
-            checkin(host, port, client)
-          else
-            client.close
-          end
+          release_once(key, entry, released)
           nil
         end
 
         begin
-          client.do_get(ticket, pool, headers: headers, on_close: return_cb)
+          entry.client.do_get(ticket, pool, headers: headers, on_close: return_cb)
         rescue ex : IO::Error | OpenSSL::SSL::Error
-          client.close
+          evict_broken_once(key, entry, released)
           if reused && !@closed.get
-            fresh = connect_new(host, port)
-            fresh_cb = -> do
-              if fresh.healthy?
-                checkin(host, port, fresh)
-              else
-                fresh.close
-              end
-              nil
+            return retry_do_get_fresh(host, port, key, ticket, pool, headers)
+          end
+          raise ex
+        rescue ex
+          if !entry.client.healthy?
+            evict_broken_once(key, entry, released)
+            if reused && !@closed.get
+              return retry_do_get_fresh(host, port, key, ticket, pool, headers)
             end
-            begin
-              return fresh.do_get(ticket, pool, headers: headers, on_close: fresh_cb)
-            rescue retry_ex
-              fresh.close
-              raise retry_ex
-            end
+          else
+            release_once(key, entry, released)
           end
           raise ex
         end
       end
 
-      # Evicts all idle connections that have exceeded `idle_timeout` across all endpoints.
+      # Evicts all idle (`active_streams == 0`) connections that have exceeded
+      # `idle_timeout` and any unhealthy connections across all endpoints.
       def evict_idle : Int32
         evicted = [] of FlightClient
         @mutex.synchronize do
           now = Time.instant
-          @idle.each_value do |q|
-            kept = Deque(PooledEntry).new
-            while !q.empty?
-              entry = q.shift
-              if !entry.client.healthy? || (now - entry.last_used) >= @idle_timeout
+          @conns.each_value do |list|
+            list.reject! do |entry|
+              if !entry.client.healthy? || (entry.active_streams.get <= 0 && (now - entry.last_used) >= @idle_timeout)
+                entry.evicted = true
                 evicted << entry.client
+                true
               else
-                kept.push(entry)
+                false
               end
             end
-            kept.each { |e| q.push(e) }
           end
-          @idle.reject! { |_, q| q.empty? }
+          @conns.reject! { |_, list| list.empty? }
         end
         evicted.each(&.close)
         evicted.size
       end
 
+      # Number of healthy pooled connections currently idle (`active_streams == 0`).
       def idle_count(host : String? = nil, port : Int32? = nil) : Int32
         @mutex.synchronize do
           if host && port
-            @idle[endpoint_key(host, port)]?.try(&.size) || 0
+            list = @conns[endpoint_key(host, port)]?
+            list ? list.count { |e| e.client.healthy? && e.active_streams.get == 0 } : 0
           else
-            @idle.values.sum(&.size)
+            @conns.values.sum { |list| list.count { |e| e.client.healthy? && e.active_streams.get == 0 } }
+          end
+        end
+      end
+
+      # Total number of healthy pooled TCP/HTTP2 connections (active + idle).
+      def connection_count(host : String? = nil, port : Int32? = nil) : Int32
+        @mutex.synchronize do
+          if host && port
+            list = @conns[endpoint_key(host, port)]?
+            list ? list.count { |e| e.client.healthy? } : 0
+          else
+            @conns.values.sum { |list| list.count { |e| e.client.healthy? } }
+          end
+        end
+      end
+
+      # Total number of currently in-flight multiplexed RPC streams across pooled connections.
+      def active_stream_count(host : String? = nil, port : Int32? = nil) : Int32
+        @mutex.synchronize do
+          if host && port
+            list = @conns[endpoint_key(host, port)]?
+            list ? list.sum { |e| Math.max(0, e.active_streams.get) } : 0
+          else
+            @conns.values.sum { |list| list.sum { |e| Math.max(0, e.active_streams.get) } }
           end
         end
       end
@@ -1583,12 +1673,13 @@ module Querious
         return if @closed.swap(true)
         all = [] of FlightClient
         @mutex.synchronize do
-          @idle.each_value do |q|
-            while !q.empty?
-              all << q.shift.client
+          @conns.each_value do |list|
+            list.each do |entry|
+              entry.evicted = true
+              all << entry.client
             end
           end
-          @idle.clear
+          @conns.clear
         end
         all.each(&.close)
       end
@@ -1597,45 +1688,187 @@ module Querious
         "#{host}:#{port}"
       end
 
-      private def checkout_with_origin(host : String, port : Int32) : {FlightClient, Bool}
-        raise Error.new("FlightClientPool is closed") if @closed.get
-        key = endpoint_key(host, port)
-        stale = [] of FlightClient
-        found : FlightClient? = nil
-
-        @mutex.synchronize do
-          if q = @idle[key]?
-            now = Time.instant
-            while !q.empty?
-              entry = q.pop # LIFO prefers warmest connection
-              if !entry.client.healthy? || (now - entry.last_used) >= @idle_timeout
-                stale << entry.client
-              else
-                found = entry.client
-                break
-              end
-            end
-            @idle.delete(key) if q.empty?
-          end
+      private def retry_do_get_fresh(
+        host : String,
+        port : Int32,
+        key : String,
+        ticket : Ticket,
+        pool : Columnar::MemoryPool,
+        headers : Hash(String, String)?,
+      ) : RecordBatchStream
+        fresh = dial_and_register(host, port)
+        fresh_rel = Atomic(Bool).new(false)
+        fresh_cb = -> do
+          release_once(key, fresh, fresh_rel)
+          nil
         end
-
-        stale.each(&.close)
-        if c = found
-          {c, true}
-        else
-          {connect_new(host, port), false}
+        begin
+          fresh.client.do_get(ticket, pool, headers: headers, on_close: fresh_cb)
+        rescue retry_ex
+          if fresh.client.healthy?
+            release_once(key, fresh, fresh_rel)
+          else
+            evict_broken_once(key, fresh, fresh_rel)
+          end
+          raise retry_ex
         end
       end
 
-      private def evict_expired_locked(q : Deque(PooledEntry)) : Nil
-        now = Time.instant
-        while !q.empty?
-          oldest = q.first
-          if !oldest.client.healthy? || (now - oldest.last_used) >= @idle_timeout
-            q.shift.client.close
+      private def acquire_connection(host : String, port : Int32) : {PooledConnection, Bool}
+        raise Error.new("FlightClientPool is closed") if @closed.get
+        key = endpoint_key(host, port)
+        stale = [] of FlightClient
+
+        # Fast path: pick a healthy connection with available stream capacity.
+        found, dial_mtx = @mutex.synchronize do
+          picked = pick_available_locked(key, stale)
+          if picked
+            {picked, nil}
           else
-            break
+            {nil, @dial_mutexes[key] ||= Mutex.new}
           end
+        end
+
+        stale.each(&.close) unless stale.empty?
+        return {found, true} if found
+
+        # Single-flight per-endpoint dial: avoids opening N TCP sockets when N
+        # concurrent fibers hit a cold endpoint simultaneously.
+        dial_mtx.not_nil!.synchronize do
+          raise Error.new("FlightClientPool is closed") if @closed.get
+          stale2 = [] of FlightClient
+          rechecked = @mutex.synchronize { pick_available_locked(key, stale2) }
+          stale2.each(&.close) unless stale2.empty?
+          return {rechecked, true} if rechecked
+
+          {dial_and_register_locked_dial(host, port, key), false}
+        end
+      end
+
+      private def dial_and_register(host : String, port : Int32) : PooledConnection
+        key = endpoint_key(host, port)
+        dial_mtx = @mutex.synchronize { @dial_mutexes[key] ||= Mutex.new }
+        dial_mtx.synchronize do
+          raise Error.new("FlightClientPool is closed") if @closed.get
+          dial_and_register_locked_dial(host, port, key)
+        end
+      end
+
+      private def dial_and_register_locked_dial(host : String, port : Int32, key : String) : PooledConnection
+        client = connect_new(host, port)
+        entry = PooledConnection.new(client, initial_streams: 1, last_used: Time.instant)
+        should_close = false
+
+        @mutex.synchronize do
+          if @closed.get
+            entry.evicted = true
+            should_close = true
+          else
+            list = @conns[key] ||= [] of PooledConnection
+            list << entry
+          end
+        end
+
+        if should_close
+          client.close
+          raise Error.new("FlightClientPool is closed")
+        end
+
+        entry
+      end
+
+      # Must be called with `@mutex` held. Selects the least-loaded healthy
+      # connection below `max_streams_per_conn` (or any least-loaded healthy
+      # connection when already at `max_per_endpoint`), atomically incrementing
+      # its `active_streams` counter.
+      private def pick_available_locked(key : String, stale : Array(FlightClient)) : PooledConnection?
+        list = @conns[key]?
+        return nil unless list
+
+        now = Time.instant
+        list.reject! do |entry|
+          if !entry.client.healthy? || (entry.active_streams.get <= 0 && (now - entry.last_used) >= @idle_timeout)
+            entry.evicted = true
+            stale << entry.client
+            true
+          else
+            false
+          end
+        end
+
+        if list.empty?
+          @conns.delete(key)
+          return nil
+        end
+
+        best : PooledConnection? = nil
+        best_load = Int32::MAX
+        list.each do |entry|
+          load = entry.active_streams.get
+          if load < best_load
+            best = entry
+            best_load = load
+          end
+        end
+
+        if chosen = best
+          if best_load < @max_streams_per_conn || list.size >= @max_per_endpoint
+            chosen.active_streams.add(1)
+            chosen.last_used = now
+            return chosen
+          end
+        end
+
+        nil
+      end
+
+      private def release_once(key : String, entry : PooledConnection, released : Atomic(Bool)) : Nil
+        return if released.swap(true)
+        release_entry(key, entry)
+      end
+
+      private def evict_broken_once(key : String, entry : PooledConnection, released : Atomic(Bool)) : Nil
+        already_released = released.swap(true)
+        unless already_released
+          decrement_active_streams(entry)
+        end
+        should_close = false
+        @mutex.synchronize do
+          unless entry.evicted
+            entry.evicted = true
+            should_close = true
+          end
+          if list = @conns[key]?
+            list.reject! { |e| e.same?(entry) }
+            @conns.delete(key) if list.empty?
+          end
+        end
+        entry.client.close if should_close
+      end
+
+      private def release_entry(key : String, entry : PooledConnection) : Nil
+        decrement_active_streams(entry)
+        should_close = false
+        @mutex.synchronize do
+          entry.last_used = Time.instant
+          if @closed.get || !entry.client.healthy?
+            unless entry.evicted
+              entry.evicted = true
+              should_close = true
+            end
+            if list = @conns[key]?
+              list.reject! { |e| e.same?(entry) }
+              @conns.delete(key) if list.empty?
+            end
+          end
+        end
+        entry.client.close if should_close
+      end
+
+      private def decrement_active_streams(entry : PooledConnection) : Nil
+        prev = entry.active_streams.sub(1)
+        if prev <= 0
+          entry.active_streams.set(0)
         end
       end
 

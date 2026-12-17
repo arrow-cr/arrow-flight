@@ -758,5 +758,143 @@ describe "Querious Arrow Flight HTTP/2 gRPC Server & Client" do
         end
       end
     end
+
+    it "multiplexes 16 concurrent FlightClientPool#do_get RPCs over 1 single TCP connection and scales out only past max_streams_per_conn" do
+      with_checked_pool do |server_pool|
+        with_checked_pool do |client_pool|
+          ctx = Fiber::ExecutionContext::Parallel.new("flight-pool-mux", maximum: 4)
+          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: server_pool, execution_context: ctx))
+
+          schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("k", Querious::Columnar::DataType.int64, nullable: false),
+            Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+          ])
+          keys = Array(Int64).new(16) { |i| i.to_i64 }
+          vals = Array(Int64).new(16) { |i| (i * 100).to_i64 }
+          batch = Querious::Columnar::RecordBatch.new(schema, [
+            Querious::Columnar::Int64Array.from_values(keys, pool: server_pool),
+            Querious::Columnar::Int64Array.from_values(vals, pool: server_pool),
+          ] of Querious::Columnar::ColumnArray)
+          tbl = session.register_batches("items", schema, [batch])
+
+          service = Querious::Flight::QueriousFlightService.new(session)
+          server = Querious::Flight::FlightServer.new(
+            service,
+            host: "127.0.0.1",
+            port: 0,
+            pool: server_pool,
+            exec_ctx: ctx,
+            max_concurrent_streams: 128_u32,
+          )
+          server.start
+
+          mux_pool = Querious::Flight::FlightClientPool.new(
+            max_per_endpoint: 4,
+            max_streams_per_conn: 64,
+            idle_timeout: 50.milliseconds,
+          )
+          begin
+            # 16 concurrent DoGet RPCs launched simultaneously against a cold pool
+            # MUST share 1 single HTTP/2 TCP connection!
+            n = 16
+            gate = Channel(Nil).new(n)
+            release_gate = Channel(Nil).new(n)
+            results = Channel({Int32, Int64}).new(n)
+
+            n.times do |i|
+              ctx.spawn do
+                ticket = Querious::Flight::Ticket.new("sql:SELECT v FROM items WHERE k = #{i}")
+                stream = mux_pool.do_get("127.0.0.1", server.port, ticket, client_pool)
+                begin
+                  gate.send(nil)
+                  release_gate.receive
+                  batches = stream.collect_batches
+                  begin
+                    sum = 0_i64
+                    batches.each do |b|
+                      arr = b["v"].as(Querious::Columnar::Int64Array)
+                      b.row_count.times { |r| sum += arr[r].not_nil! }
+                    end
+                    results.send({i, sum})
+                  ensure
+                    batches.each(&.release)
+                  end
+                ensure
+                  stream.close
+                end
+              end
+            end
+
+            # Wait until all 16 DoGet streams are simultaneously open and in-flight!
+            n.times { gate.receive }
+            mux_pool.active_stream_count("127.0.0.1", server.port).should eq(16)
+            mux_pool.connection_count("127.0.0.1", server.port).should eq(1)
+            server.total_connections.should eq(1_i64)
+
+            # Release all 16 streams to drain & close
+            n.times { release_gate.send(nil) }
+            got = {} of Int32 => Int64
+            n.times do
+              idx, val = results.receive
+              got[idx] = val
+            end
+
+            n.times do |i|
+              got[i].should eq((i * 100).to_i64)
+            end
+
+            # All 16 streams completed over that 1 single TCP connection!
+            server.total_connections.should eq(1_i64)
+            mux_pool.active_stream_count("127.0.0.1", server.port).should eq(0)
+            mux_pool.connection_count("127.0.0.1", server.port).should eq(1)
+            mux_pool.idle_count("127.0.0.1", server.port).should eq(1)
+
+            # Idle eviction closes the connection once idle_timeout expires
+            sleep 70.milliseconds
+            mux_pool.evict_idle.should eq(1)
+            mux_pool.connection_count("127.0.0.1", server.port).should eq(0)
+
+            # Scale-out check: with max_streams_per_conn: 2, 4 simultaneous streams open 2 connections!
+            small_pool = Querious::Flight::FlightClientPool.new(
+              max_per_endpoint: 4,
+              max_streams_per_conn: 2,
+              idle_timeout: 5.seconds,
+            )
+            begin
+              g2 = Channel(Nil).new(4)
+              r2 = Channel(Nil).new(4)
+              d2 = Channel(Nil).new(4)
+              4.times do |i|
+                ctx.spawn do
+                  st = small_pool.do_get("127.0.0.1", server.port, Querious::Flight::Ticket.new("sql:SELECT v FROM items WHERE k = #{i}"), client_pool)
+                  begin
+                    g2.send(nil)
+                    r2.receive
+                    bs = st.collect_batches
+                    bs.each(&.release)
+                  ensure
+                    st.close
+                    d2.send(nil)
+                  end
+                end
+              end
+              4.times { g2.receive }
+              small_pool.active_stream_count("127.0.0.1", server.port).should eq(4)
+              small_pool.connection_count("127.0.0.1", server.port).should eq(2)
+              4.times { r2.send(nil) }
+              4.times { d2.receive }
+              small_pool.active_stream_count("127.0.0.1", server.port).should eq(0)
+              small_pool.idle_count("127.0.0.1", server.port).should eq(2)
+            ensure
+              small_pool.close
+            end
+          ensure
+            mux_pool.close
+            server.stop
+            tbl.release
+          end
+        end
+      end
+    end
   end
 end
