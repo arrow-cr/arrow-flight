@@ -11,6 +11,9 @@ crystal: '>= 1.22.0'
 license: MIT
 
 dependencies:
+  querious-arrow-ipc:
+    github: querious-cr/arrow-ipc
+    branch: main
   querious-engine:
     github: querious-cr/engine
     branch: main

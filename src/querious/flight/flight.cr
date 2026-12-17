@@ -2,6 +2,7 @@ require "openssl"
 require "querious-proto"
 require "./h2_grpc"
 require "querious-engine"
+require "querious-arrow-ipc"
 
 module Querious
   module Flight
@@ -80,26 +81,75 @@ module Querious
       end
     end
 
-    # Helper converting Querious schemas and batches to/from Flight wire payloads.
+    # Helper converting Querious schemas and batches to/from official Apache
+    # Arrow Flight IPC v5 Flatbuffers wire payloads, with backward-compatible
+    # auto-detection fallback for legacy QIPC / `ColumnarSpillCodec` peers.
     module WireCodec
       extend self
 
+      QIPC_MAGIC = IOFormat::IpcCodec::FILE_MAGIC # 0x51495043 ("QIPC")
+
+      # Encodes `schema` as an encapsulated Apache Arrow IPC v5 Schema message:
+      # `[0xFF, 0xFF, 0xFF, 0xFF]` + `uint32_le(padded_len)` + 8-byte-aligned
+      # Flatbuffer `Message(Schema)`.
+      #
+      # Used for `FlightInfo.schema`, `ActionCreatePreparedStatementResult`
+      # (`dataset_schema` / `parameter_schema`), and `CommandGetTables`
+      # `table_schema` column values.
       def encode_schema(schema : Columnar::Schema) : Bytes
-        io = IO::Memory.new
-        IOFormat::IpcCodec.write_schema(io, schema)
-        io.to_slice
+        ArrowIpc.encode_schema_message(schema)
       end
 
+      # Encodes `schema` as a raw Flatbuffer `Message(Schema)` (without
+      # continuation marker or length prefix) for `FlightData.data_header`.
+      def encode_flight_schema_header(schema : Columnar::Schema) : Bytes
+        ArrowIpc.encode_schema_flatbuffer(schema)
+      end
+
+      # Decodes a schema from any supported wire format:
+      # - Standard Arrow IPC v5 encapsulated Schema (`0xFFFFFFFF` + len + FB)
+      # - Legacy Arrow IPC v4 encapsulated Schema (`len` + FB)
+      # - Raw Flatbuffer `Message(Schema)` (`FlightData.data_header`)
+      # - Legacy Querious `QIPC` schema payload
       def decode_schema(bytes : Bytes) : Columnar::Schema
-        IOFormat::IpcCodec.read_schema(IO::Memory.new(bytes, writable: false))
+        if bytes.size >= 4 && IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4]) == QIPC_MAGIC
+          return IOFormat::IpcCodec.read_schema(IO::Memory.new(bytes, writable: false))
+        end
+        ArrowIpc.decode_schema_message(bytes)
       end
 
+      # Encodes `batch` into `{data_header, data_body}` for a standard Apache
+      # Arrow Flight `FlightData` message:
+      # - `data_header`: raw Flatbuffer `Message(RecordBatch)` (`bodyLength == data_body.size`)
+      # - `data_body`: concatenated 8-byte-aligned Arrow IPC buffers
+      def encode_flight_batch(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : {Bytes, Bytes}
+        ArrowIpc.encode_record_batch_parts(batch, pool)
+      end
+
+      # Decodes a `RecordBatch` from `FlightData.{data_header, data_body}`:
+      # - If `header` is non-empty, decodes standard Apache Arrow IPC `RecordBatch`
+      # - Otherwise falls back to legacy `ColumnarSpillCodec` payload in `body`
+      def decode_flight_batch(
+        header : Bytes,
+        body : Bytes,
+        schema : Columnar::Schema,
+        pool : Columnar::MemoryPool,
+      ) : Columnar::RecordBatch
+        unless header.empty?
+          return ArrowIpc.decode_record_batch_parts(header, body, schema, pool)
+        end
+        decode_batch(body, schema, pool)
+      end
+
+      # Legacy single-buffer batch encoder kept for backward compatibility.
+      # Flight `DoGet`/`DoPut` should use `#encode_flight_batch`.
       def encode_batch(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Bytes
         io = IO::Memory.new
         ColumnarSpillCodec.write_batch(io, batch, pool)
         io.to_slice
       end
 
+      # Legacy single-buffer batch decoder kept for backward compatibility.
       def decode_batch(bytes : Bytes, schema : Columnar::Schema, pool : Columnar::MemoryPool) : Columnar::RecordBatch
         ColumnarSpillCodec.read_batch(IO::Memory.new(bytes, writable: false), schema, pool) ||
           raise Error.new("Empty FlightData batch payload")
@@ -670,17 +720,17 @@ module Querious
               ticket = Ticket.from_proto(req_messages[0])
               stream = @service.do_get(ticket)
               begin
-                schema_fd = FlightData.new(data_header: WireCodec.encode_schema(stream.schema))
+                schema_fd = FlightData.new(data_header: WireCodec.encode_flight_schema_header(stream.schema))
                 writer.write_grpc_message(stream_id, schema_fd.to_proto, compression: resp_comp)
                 stream.each_batch do |batch|
                   begin
                     if cancel.cancelled?
                       break
                     end
-                    body = WireCodec.encode_batch(batch, @pool)
+                    header, body = WireCodec.encode_flight_batch(batch, @pool)
                     writer.write_grpc_message(
                       stream_id,
-                      FlightData.new(data_body: body).to_proto,
+                      FlightData.new(data_header: header, data_body: body).to_proto,
                       compression: resp_comp
                     )
                   ensure
@@ -699,8 +749,12 @@ module Querious
               begin
                 (1...req_messages.size).each do |i|
                   fd = FlightData.from_proto(req_messages[i])
-                  next if fd.data_body.empty?
-                  batches << WireCodec.decode_batch(fd.data_body, schema, @pool)
+                  next if fd.data_header.empty? && fd.data_body.empty?
+                  if !fd.data_header.empty?
+                    hdr_type = ArrowIpc.message_header_type(fd.data_header)
+                    next unless hdr_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+                  end
+                  batches << WireCodec.decode_flight_batch(fd.data_header, fd.data_body, schema, @pool)
                 end
                 res = @service.do_put(desc, schema, batches)
                 writer.write_grpc_message(stream_id, res.to_proto, compression: resp_comp)
@@ -1169,16 +1223,16 @@ module Querious
         begin
           schema_fd = FlightData.new(
             descriptor: descriptor,
-            data_header: WireCodec.encode_schema(stream.schema)
+            data_header: WireCodec.encode_flight_schema_header(stream.schema)
           )
           @writer.write_grpc_message(sid, schema_fd.to_proto, end_stream: false, compression: @compression)
 
           stream.each_batch do |batch|
             begin
-              body = WireCodec.encode_batch(batch, pool)
+              header, body = WireCodec.encode_flight_batch(batch, pool)
               @writer.write_grpc_message(
                 sid,
-                FlightData.new(data_body: body).to_proto,
+                FlightData.new(data_header: header, data_body: body).to_proto,
                 end_stream: false,
                 compression: @compression
               )
@@ -1525,8 +1579,12 @@ module Querious
             case ev
             when Bytes
               fd = FlightData.from_proto(ev)
-              next if fd.data_body.empty?
-              return WireCodec.decode_batch(fd.data_body, @schema, @pool)
+              next if fd.data_header.empty? && fd.data_body.empty?
+              if !fd.data_header.empty?
+                hdr_type = ArrowIpc.message_header_type(fd.data_header)
+                next unless hdr_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+              end
+              return WireCodec.decode_flight_batch(fd.data_header, fd.data_body, @schema, @pool)
             when StreamTrailer
               @finished = true
               @client.finish_stream_local(@stream_id)

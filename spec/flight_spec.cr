@@ -1194,5 +1194,70 @@ describe "Querious Arrow Flight HTTP/2 gRPC Server & Client" do
         end
       end
     end
+
+    it "emits standard Apache Arrow IPC v5 Flatbuffers for FlightInfo.schema and FlightData (with QIPC/spill fallback)" do
+      with_checked_pool do |pool|
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, nullable: false),
+          Querious::Columnar::Field.new("name", Querious::Columnar::DataType.utf8_view, nullable: true),
+          Querious::Columnar::Field.new("ts", Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, nil), nullable: false),
+        ])
+
+        # 1. WireCodec.encode_schema emits encapsulated Arrow IPC v5 (0xFFFFFFFF + aligned len + Flatbuffer Message)
+        enc_schema = Querious::Flight::WireCodec.encode_schema(schema)
+        IO::ByteFormat::LittleEndian.decode(UInt32, enc_schema[0, 4]).should eq(0xFFFFFFFF_u32)
+        meta_len = IO::ByteFormat::LittleEndian.decode(Int32, enc_schema[4, 4])
+        (meta_len % 8).should eq(0)
+        enc_schema.size.should eq(8 + meta_len)
+        Querious::Flight::WireCodec.decode_schema(enc_schema).should eq(schema)
+
+        # 2. WireCodec.encode_flight_schema_header emits raw Flatbuffer Message(Schema) (no continuation, no len prefix)
+        raw_schema_hdr = Querious::Flight::WireCodec.encode_flight_schema_header(schema)
+        IO::ByteFormat::LittleEndian.decode(UInt32, raw_schema_hdr[0, 4]).should_not eq(0xFFFFFFFF_u32)
+        Querious::ArrowIpc.message_header_type(raw_schema_hdr).should eq(Querious::ArrowIpc::MESSAGE_HEADER_SCHEMA)
+        Querious::Flight::WireCodec.decode_schema(raw_schema_hdr).should eq(schema)
+
+        # 3. WireCodec.decode_schema preserves backward compatibility with legacy QIPC payloads
+        legacy_io = IO::Memory.new
+        Querious::IOFormat::IpcCodec.write_schema(legacy_io, schema)
+        legacy_bytes = legacy_io.to_slice
+        IO::ByteFormat::LittleEndian.decode(UInt32, legacy_bytes[0, 4]).should eq(0x5149_5043_u32)
+        Querious::Flight::WireCodec.decode_schema(legacy_bytes).should eq(schema)
+
+        # 4. WireCodec.encode_flight_batch / decode_flight_batch emit & decode standard Arrow IPC RecordBatch parts
+        batch = Querious::Columnar::RecordBatch.new(schema, [
+          Querious::Columnar::Int64Array.from_values([10_i64, 20_i64], pool: pool).as(Querious::Columnar::ColumnArray),
+          Querious::Columnar::Utf8ViewArray.from_nullable(["alpha", nil], pool: pool).as(Querious::Columnar::ColumnArray),
+          Querious::Columnar::Int64Array.from_values([100_i64, 200_i64], pool: pool, data_type: Querious::Columnar::DataType.timestamp(Querious::Columnar::TimeUnit::Nanosecond, nil)).as(Querious::Columnar::ColumnArray),
+        ])
+        begin
+          rb_hdr, rb_body = Querious::Flight::WireCodec.encode_flight_batch(batch, pool)
+          IO::ByteFormat::LittleEndian.decode(UInt32, rb_hdr[0, 4]).should_not eq(0xFFFFFFFF_u32)
+          Querious::ArrowIpc.message_header_type(rb_hdr).should eq(Querious::ArrowIpc::MESSAGE_HEADER_RECORD_BATCH)
+          (rb_body.size % 8).should eq(0)
+
+          dec_arrow = Querious::Flight::WireCodec.decode_flight_batch(rb_hdr, rb_body, schema, pool)
+          begin
+            dec_arrow[0].as(Querious::Columnar::Int64Array).to_a.should eq([10_i64, 20_i64])
+            dec_arrow[1].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["alpha", nil])
+            dec_arrow[2].as(Querious::Columnar::Int64Array).to_a.should eq([100_i64, 200_i64])
+          ensure
+            dec_arrow.release
+          end
+
+          # Legacy ColumnarSpillCodec fallback when header is empty
+          legacy_body = Querious::Flight::WireCodec.encode_batch(batch, pool)
+          dec_legacy = Querious::Flight::WireCodec.decode_flight_batch(Bytes.empty, legacy_body, schema, pool)
+          begin
+            dec_legacy[0].as(Querious::Columnar::Int64Array).to_a.should eq([10_i64, 20_i64])
+            dec_legacy[1].as(Querious::Columnar::Utf8ViewArray).to_a.should eq(["alpha", nil])
+          ensure
+            dec_legacy.release
+          end
+        ensure
+          batch.release
+        end
+      end
+    end
   end
 end
