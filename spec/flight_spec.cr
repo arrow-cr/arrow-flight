@@ -1,4 +1,5 @@
 require "./spec_helper"
+require "file_utils"
 
 describe "Querious Arrow Flight HTTP/2 gRPC Server & Client" do
   it "executes ListFlights, GetFlightInfo, DoGet SQL, DoPut ingestion, and DoAction over live TCP HTTP/2 gRPC" do
@@ -431,6 +432,329 @@ describe "Querious Arrow Flight HTTP/2 gRPC Server & Client" do
         ensure
           socket.close rescue nil
           server.stop
+        end
+      end
+    end
+  end
+
+  describe "Production Hardening, Flow Control, Zstd, TLS/mTLS, Multiplexing, Pooling, & Auth" do
+    it "prevents UInt32->Int32 negative length overflow and enforces max_message_bytes and max_decompressed_bytes for gzip & zstd" do
+      # High-bit length (0x8000_0001_u32 = -2147483647 if cast to Int32!) must be rejected
+      malicious = Bytes[0_u8, 0x80_u8, 0x00_u8, 0x00_u8, 0x01_u8, 0xAA_u8]
+      dec = Querious::Flight::H2Grpc::GrpcMessageDecoder.new(max_message_bytes: 1024)
+      dec.push(malicious)
+      expect_raises(Querious::Error, /max_message_bytes/) do
+        dec.each_message { |_| }
+      end
+
+      # Zstd round-trip and decompression bomb limit
+      big_payload = ("A" * 16_384).to_slice
+      zstd_bytes = Querious::Flight::H2Grpc::Zstd.compress(big_payload)
+      zstd_bytes.size.should be < 512
+
+      framed_zstd = Querious::Flight::H2Grpc.encode_grpc_message(big_payload, compression: "zstd")
+      zdec = Querious::Flight::H2Grpc::GrpcMessageDecoder.new(encoding: "zstd", max_decompressed_bytes: 32_768)
+      zdec.push(framed_zstd)
+      out = [] of Bytes
+      zdec.each_message { |m| out << m }
+      out.size.should eq(1)
+      out[0].should eq(big_payload)
+
+      # Exceeding max_decompressed_bytes rejects both zstd and gzip bombs
+      zdec_small = Querious::Flight::H2Grpc::GrpcMessageDecoder.new(encoding: "zstd", max_decompressed_bytes: 1024)
+      zdec_small.push(framed_zstd)
+      expect_raises(Querious::Error, /max_decompressed_bytes/) do
+        zdec_small.each_message { |_| }
+      end
+
+      framed_gzip = Querious::Flight::H2Grpc.encode_grpc_message(big_payload, compression: "gzip")
+      gdec_small = Querious::Flight::H2Grpc::GrpcMessageDecoder.new(gzip: true, max_decompressed_bytes: 1024)
+      gdec_small.push(framed_gzip)
+      expect_raises(Querious::Error, /max_decompressed_bytes/) do
+        gdec_small.each_message { |_| }
+      end
+
+      # Oversized HTTP/2 frame header rejected before allocation
+      oversized_hdr = Bytes[0x01_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x00_u8, 0x01_u8]
+      expect_raises(Querious::Flight::H2Grpc::FrameSizeError) do
+        Querious::Flight::H2Grpc.read_frame(IO::Memory.new(oversized_hdr), max_frame_size: 16_384)
+      end
+    end
+
+    it "enforces RFC 7540 connection & per-stream send windows, sends initial conn WINDOW_UPDATE, and honors SETTINGS_MAX_CONCURRENT_STREAMS" do
+      with_checked_pool do |pool|
+        ctx = Fiber::ExecutionContext::Parallel.new("flight-fc-spec", maximum: 2)
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+        service = Querious::Flight::QueriousFlightService.new(session)
+        # Return a 4 KiB payload to force multiple chunks under a tiny 512-byte peer window
+        payload_str = "x" * 4096
+        service.register_action("big") { |_| [Querious::Flight::ActionResult.new(payload_str.to_slice)] }
+
+        server = Querious::Flight::FlightServer.new(
+          service,
+          host: "127.0.0.1",
+          port: 0,
+          pool: pool,
+          exec_ctx: ctx,
+          max_concurrent_streams: 1_u32,
+        )
+        server.start
+
+        socket = TCPSocket.new("127.0.0.1", server.port)
+        begin
+          socket.write(Querious::Flight::H2Grpc::PREFACE)
+          # Advertise tiny 512-byte initial stream window!
+          Querious::Flight::H2Grpc.write_settings(socket, initial_window: 512_u32, max_frame_size: 16_384_u32)
+
+          # Read server initial SETTINGS and initial stream-0 WINDOW_UPDATE
+          saw_settings = false
+          saw_conn_wu = false
+          2.times do
+            f = Querious::Flight::H2Grpc.read_frame(socket).not_nil!
+            if f.type == Querious::Flight::H2Grpc::FRAME_SETTINGS && !f.ack?
+              saw_settings = true
+              Querious::Flight::H2Grpc.write_settings_ack(socket)
+            elsif f.type == Querious::Flight::H2Grpc::FRAME_WINDOW_UPDATE && f.stream_id == 0_u32
+              saw_conn_wu = true
+              Querious::Flight::H2Grpc.parse_window_update(f.payload).should be > 65_535_u32
+            end
+          end
+          saw_settings.should be_true
+          saw_conn_wu.should be_true
+
+          # Send DoAction("big") on stream 1
+          hdrs = Querious::Flight::H2Grpc::Hpack.encode_headers([
+            {":method", "POST"},
+            {":scheme", "http"},
+            {":path", Querious::Flight::PATH_DO_ACTION},
+            {"content-type", "application/grpc"},
+          ])
+          Querious::Flight::H2Grpc.write_frame(socket, Querious::Flight::H2Grpc::FRAME_HEADERS, Querious::Flight::H2Grpc::FLAG_END_HEADERS, 1_u32, hdrs)
+          Querious::Flight::H2Grpc.write_grpc_message(socket, 1_u32, Querious::Flight::Action.new("big").to_proto, end_stream: true)
+
+          # Receive DATA frames respecting the 512-byte window: server must NOT send > 512 bytes before WINDOW_UPDATE
+          dec = Querious::Flight::H2Grpc::GrpcMessageDecoder.new
+          msgs = [] of Bytes
+          data_frames = 0
+          loop do
+            f = Querious::Flight::H2Grpc.read_frame(socket).not_nil!
+            case f.type
+            when Querious::Flight::H2Grpc::FRAME_DATA
+              next unless f.stream_id == 1_u32
+              f.payload.size.should be <= 512
+              data_frames += 1
+              dec.push(f.payload)
+              dec.each_message { |m| msgs << m }
+              # Replenish both stream and connection window so server resumes sending!
+              Querious::Flight::H2Grpc.write_window_update(socket, 0_u32, f.payload.size.to_u32)
+              Querious::Flight::H2Grpc.write_window_update(socket, 1_u32, f.payload.size.to_u32)
+            when Querious::Flight::H2Grpc::FRAME_HEADERS
+              break if f.stream_id == 1_u32 && f.end_stream?
+            end
+          end
+          data_frames.should be >= 8
+          msgs.size.should eq(1)
+          String.new(Querious::Flight::ActionResult.from_proto(msgs[0]).body).should eq(payload_str)
+
+          # Verify max_concurrent_streams = 1 rejects a 2nd concurrent open stream with RST_STREAM(REFUSED_STREAM)
+          Querious::Flight::H2Grpc.write_frame(socket, Querious::Flight::H2Grpc::FRAME_HEADERS, Querious::Flight::H2Grpc::FLAG_END_HEADERS, 3_u32, hdrs)
+          Querious::Flight::H2Grpc.write_frame(socket, Querious::Flight::H2Grpc::FRAME_HEADERS, Querious::Flight::H2Grpc::FLAG_END_HEADERS, 5_u32, hdrs)
+
+          rst_code : UInt32? = nil
+          5.times do
+            f = Querious::Flight::H2Grpc.read_frame(socket).not_nil!
+            if f.type == Querious::Flight::H2Grpc::FRAME_RST_STREAM && f.stream_id == 5_u32
+              rst_code = Querious::Flight::H2Grpc.parse_rst_stream(f.payload)
+              break
+            end
+          end
+          rst_code.should eq(Querious::Flight::H2Grpc::ERR_REFUSED_STREAM)
+        ensure
+          socket.close rescue nil
+          server.stop
+        end
+      end
+    end
+
+    it "supports end-to-end zstd compression, concurrent multiplexed RPCs without head-of-line blocking, and streaming DoGet early close" do
+      with_checked_pool do |pool|
+        ctx = Fiber::ExecutionContext::Parallel.new("flight-mux-spec", maximum: 4)
+        session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+
+        schema = Querious::Columnar::Schema.new([
+          Querious::Columnar::Field.new("v", Querious::Columnar::DataType.int64, nullable: false),
+        ])
+        batches_in = (0...10).map do |i|
+          Querious::Columnar::RecordBatch.new(schema, [
+            Querious::Columnar::Int64Array.from_values([i.to_i64, (i + 100).to_i64], pool: pool),
+          ] of Querious::Columnar::ColumnArray)
+        end
+        tbl = session.register_batches("nums", schema, batches_in)
+
+        service = Querious::Flight::QueriousFlightService.new(session)
+        slow_gate = Channel(Nil).new(1)
+        service.register_action("slow") do |_|
+          slow_gate.receive?
+          [Querious::Flight::ActionResult.new("slow_done".to_slice)]
+        end
+        service.register_action("fast") do |_|
+          [Querious::Flight::ActionResult.new("fast_done".to_slice)]
+        end
+
+        server = Querious::Flight::FlightServer.new(
+          service,
+          host: "127.0.0.1",
+          port: 0,
+          pool: pool,
+          exec_ctx: ctx,
+          compression: "zstd",
+        )
+        server.start
+
+        client = Querious::Flight::FlightClient.connect("127.0.0.1", server.port, compression: "zstd")
+        begin
+          # Launch slow RPC on stream 1; verify fast RPC on stream 3 completes BEFORE slow RPC!
+          slow_res_ch = Channel(String).new(1)
+          spawn do
+            res = client.do_action(Querious::Flight::Action.new("slow"))
+            slow_res_ch.send(String.new(res[0].body))
+          end
+
+          Fiber.yield
+          fast_res = client.do_action(Querious::Flight::Action.new("fast"))
+          String.new(fast_res[0].body).should eq("fast_done")
+
+          # Now unblock slow RPC and verify it completes cleanly
+          slow_gate.send(nil)
+          slow_res_ch.receive.should eq("slow_done")
+
+          # Streaming DoGet: read 1 batch and close early (sends RST_STREAM), then verify connection stays healthy
+          stream = client.do_get(Querious::Flight::Ticket.new("table:nums"), pool)
+          first = stream.next_message.as(Querious::Columnar::RecordBatch)
+          first.row_count.should eq(2)
+          first.release
+          stream.close
+
+          # Connection must still work cleanly after early stream cancellation!
+          health = client.do_action(Querious::Flight::Action.new("health"))
+          String.new(health[0].body).should eq("ok")
+        ensure
+          slow_gate.close rescue nil
+          client.close
+          server.stop
+          tbl.release
+        end
+      end
+    end
+
+    it "supports TLS and mTLS (mutual TLS with ALPN h2), AuthContext interceptors, idle timeout, and FlightClientPool reconnect" do
+      with_checked_pool do |pool|
+        tmp_dir = File.tempname("querious_mtls")
+        Dir.mkdir_p(tmp_dir)
+        ca_key = File.join(tmp_dir, "ca.key")
+        ca_crt = File.join(tmp_dir, "ca.crt")
+        srv_key = File.join(tmp_dir, "srv.key")
+        srv_csr = File.join(tmp_dir, "srv.csr")
+        srv_crt = File.join(tmp_dir, "srv.crt")
+        cli_key = File.join(tmp_dir, "cli.key")
+        cli_csr = File.join(tmp_dir, "cli.csr")
+        cli_crt = File.join(tmp_dir, "cli.crt")
+        ext_file = File.join(tmp_dir, "ext.cnf")
+        File.write(ext_file, "subjectAltName=IP:127.0.0.1,DNS:localhost\n")
+
+        begin
+          # Generate ephemeral CA, server cert, and client cert for mTLS
+          Process.run("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", ca_key, "-out", ca_crt, "-days", "1", "-subj", "/CN=QueriousTestCA"], error: Process::Redirect::Close).success?.should be_true
+          Process.run("openssl", ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", srv_key, "-out", srv_csr, "-subj", "/CN=127.0.0.1"], error: Process::Redirect::Close).success?.should be_true
+          Process.run("openssl", ["x509", "-req", "-in", srv_csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-out", srv_crt, "-days", "1", "-extfile", ext_file], error: Process::Redirect::Close).success?.should be_true
+          Process.run("openssl", ["req", "-newkey", "rsa:2048", "-nodes", "-keyout", cli_key, "-out", cli_csr, "-subj", "/CN=QueriousClient"], error: Process::Redirect::Close).success?.should be_true
+          Process.run("openssl", ["x509", "-req", "-in", cli_csr, "-CA", ca_crt, "-CAkey", ca_key, "-CAcreateserial", "-out", cli_crt, "-days", "1"], error: Process::Redirect::Close).success?.should be_true
+
+          srv_tls = OpenSSL::SSL::Context::Server.new
+          srv_tls.certificate_chain = srv_crt
+          srv_tls.private_key = srv_key
+          srv_tls.ca_certificates = ca_crt
+          srv_tls.verify_mode = OpenSSL::SSL::VerifyMode::PEER | OpenSSL::SSL::VerifyMode::FAIL_IF_NO_PEER_CERT
+
+          cli_tls = OpenSSL::SSL::Context::Client.new
+          cli_tls.certificate_chain = cli_crt
+          cli_tls.private_key = cli_key
+          cli_tls.ca_certificates = ca_crt
+          cli_tls.verify_mode = OpenSSL::SSL::VerifyMode::PEER
+
+          ctx = Fiber::ExecutionContext::Parallel.new("flight-mtls-spec", maximum: 2)
+          session = Querious::Session.new(Querious::RuntimeEnv.new(memory_pool: pool, execution_context: ctx))
+          service = Querious::Flight::QueriousFlightService.new(session)
+          service.register_action("whoami") do |_|
+            auth = Querious::Flight::AuthContext.current
+            tenant = Querious::Flight::RequestContext.current.try(&.tenant_id) || "none"
+            [Querious::Flight::ActionResult.new("#{auth.try(&.principal)}:#{tenant}".to_slice)]
+          end
+
+          auth_ctx_cb = ->(hdrs : Hash(String, String)) : Querious::Flight::AuthContext? do
+            if hdrs["authorization"]? == "Bearer secret-tok"
+              Querious::Flight::AuthContext.new("svc-ingester", tenant_id: hdrs["x-tenant-id"]? || "acme")
+            else
+              nil
+            end
+          end
+
+          server = Querious::Flight::FlightServer.new(
+            service,
+            host: "127.0.0.1",
+            port: 0,
+            pool: pool,
+            exec_ctx: ctx,
+            tls_context: srv_tls,
+            auth_context_handler: auth_ctx_cb,
+            idle_timeout: 80.milliseconds,
+          )
+          server.uri.should start_with("grpc+tls://")
+          server.start
+
+          client_pool = Querious::Flight::FlightClientPool.new(
+            max_per_endpoint: 4,
+            idle_timeout: 5.seconds,
+            tls_context: cli_tls,
+            auth_token: "secret-tok",
+            headers: {"x-tenant-id" => "tenant-42"},
+          )
+          begin
+            # Authenticated mTLS call via FlightClientPool
+            who = client_pool.with_client("127.0.0.1", server.port) do |c|
+              String.new(c.do_action(Querious::Flight::Action.new("whoami"))[0].body)
+            end
+            who.should eq("svc-ingester:tenant-42")
+            client_pool.idle_count("127.0.0.1", server.port).should eq(1)
+
+            # Reuse pooled connection
+            who2 = client_pool.with_client("127.0.0.1", server.port) do |c|
+              String.new(c.do_action(Querious::Flight::Action.new("whoami"), headers: {"x-tenant-id" => "tenant-99"})[0].body)
+            end
+            who2.should eq("svc-ingester:tenant-99")
+
+            # Wait past server idle_timeout -> server closes idle connection -> pool transparently reconnects!
+            sleep 120.milliseconds
+            who3 = client_pool.with_client("127.0.0.1", server.port) do |c|
+              String.new(c.do_action(Querious::Flight::Action.new("whoami"))[0].body)
+            end
+            who3.should eq("svc-ingester:tenant-42")
+
+            # Unauthenticated client gets grpc-status=16
+            bad_client = Querious::Flight::FlightClient.connect("127.0.0.1", server.port, tls_context: cli_tls, auth_token: "wrong")
+            begin
+              expect_raises(Querious::Error, /grpc-status=16/) do
+                bad_client.do_action(Querious::Flight::Action.new("whoami"))
+              end
+            ensure
+              bad_client.close
+            end
+          ensure
+            client_pool.close
+            server.stop
+          end
+        ensure
+          FileUtils.rm_rf(tmp_dir)
         end
       end
     end

@@ -4,7 +4,7 @@ require "querious-columnar"
 
 module Querious
   module Flight
-    # Pure-Crystal RFC 7540 HTTP/2 cleartext (h2c) + RFC 7541 HPACK + gRPC
+    # Pure-Crystal RFC 7540 HTTP/2 (h2c & h2 over TLS) + RFC 7541 HPACK + gRPC
     # length-prefixed wire framing used by `FlightServer` and `FlightClient`.
     module H2Grpc
       PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_slice
@@ -25,9 +25,226 @@ module Querious
       FLAG_PADDED      =  0x8_u8
       FLAG_PRIORITY    = 0x20_u8
 
-      SETTINGS_HEADER_TABLE_SIZE = 0x1_u16
-      SETTINGS_INITIAL_WINDOW    = 0x4_u16
-      MAX_DATA_CHUNK             =  16_384
+      SETTINGS_HEADER_TABLE_SIZE      = 0x1_u16
+      SETTINGS_ENABLE_PUSH            = 0x2_u16
+      SETTINGS_MAX_CONCURRENT_STREAMS = 0x3_u16
+      SETTINGS_INITIAL_WINDOW         = 0x4_u16
+      SETTINGS_MAX_FRAME_SIZE         = 0x5_u16
+      SETTINGS_MAX_HEADER_LIST_SIZE   = 0x6_u16
+
+      # RFC 7540 Section 7 error codes
+      ERR_NO_ERROR            = 0x0_u32
+      ERR_PROTOCOL_ERROR      = 0x1_u32
+      ERR_INTERNAL_ERROR      = 0x2_u32
+      ERR_FLOW_CONTROL_ERROR  = 0x3_u32
+      ERR_SETTINGS_TIMEOUT    = 0x4_u32
+      ERR_STREAM_CLOSED       = 0x5_u32
+      ERR_FRAME_SIZE_ERROR    = 0x6_u32
+      ERR_REFUSED_STREAM      = 0x7_u32
+      ERR_CANCEL              = 0x8_u32
+      ERR_COMPRESSION_ERROR   = 0x9_u32
+      ERR_ENHANCE_YOUR_CALM   = 0xb_u32
+
+      MAX_DATA_CHUNK                 = 16_384
+      MIN_MAX_FRAME_SIZE             = 16_384_u32
+      MAX_MAX_FRAME_SIZE             = 16_777_215_u32
+      DEFAULT_MAX_FRAME_SIZE         = 16_384_u32
+      DEFAULT_MAX_CONCURRENT_STREAMS = 128_u32
+      RFC_INITIAL_WINDOW_SIZE        = 65_535_i64
+      MAX_WINDOW_SIZE                = 0x7FFF_FFFF_i64
+      DEFAULT_LOCAL_WINDOW           = 16_777_216_u32
+      DEFAULT_MAX_MESSAGE_BYTES      = 64 * 1024 * 1024
+      DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+
+      class FrameSizeError < Error
+      end
+
+      class FlowControlError < Error
+      end
+
+      class ProtocolError < Error
+      end
+
+      # Native libzstd bindings for gRPC `zstd` message compression/decompression.
+      @[Link("zstd", pkg_config: "libzstd")]
+      lib LibZstd
+
+        struct InBuffer
+          src : Void*
+          size : LibC::SizeT
+          pos : LibC::SizeT
+        end
+
+        struct OutBuffer
+          dst : Void*
+          size : LibC::SizeT
+          pos : LibC::SizeT
+        end
+
+        fun compress = ZSTD_compress(
+          dst : Void*,
+          dst_capacity : LibC::SizeT,
+          src : Void*,
+          src_size : LibC::SizeT,
+          compression_level : LibC::Int,
+        ) : LibC::SizeT
+        fun compress_bound = ZSTD_compressBound(src_size : LibC::SizeT) : LibC::SizeT
+        fun is_error = ZSTD_isError(code : LibC::SizeT) : LibC::UInt
+        fun get_error_name = ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
+        fun create_dstream = ZSTD_createDStream : Void*
+        fun free_dstream = ZSTD_freeDStream(zds : Void*) : LibC::SizeT
+        fun init_dstream = ZSTD_initDStream(zds : Void*) : LibC::SizeT
+        fun decompress_stream = ZSTD_decompressStream(
+          zds : Void*,
+          output : Void*,
+          input : Void*,
+        ) : LibC::SizeT
+        fun get_frame_content_size = ZSTD_getFrameContentSize(src : Void*, src_size : LibC::SizeT) : UInt64
+      end
+
+      # Bounded Zstd compression/decompression helper preventing decompression bombs.
+      module Zstd
+        extend self
+
+        CONTENTSIZE_UNKNOWN = UInt64::MAX
+        CONTENTSIZE_ERROR   = UInt64::MAX - 1_u64
+
+        def compress(src : Bytes, level : Int32 = 3) : Bytes
+          bound = LibZstd.compress_bound(src.size.to_u64).to_i32
+          dst = Bytes.new(bound)
+          res = LibZstd.compress(
+            dst.to_unsafe.as(Void*),
+            dst.size.to_u64,
+            src.to_unsafe.as(Void*),
+            src.size.to_u64,
+            level
+          )
+          if LibZstd.is_error(res) != 0
+            msg = String.new(LibZstd.get_error_name(res))
+            raise Error.new("Zstd compression failed: #{msg}")
+          end
+          dst[0, res.to_i32]
+        end
+
+        def decompress(src : Bytes, max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES) : Bytes
+          return Bytes.empty if src.empty?
+
+          # Fast-reject frames whose declared content size already exceeds limit.
+          declared = LibZstd.get_frame_content_size(src.to_unsafe.as(Void*), src.size.to_u64)
+          if declared == CONTENTSIZE_ERROR
+            raise Error.new("Invalid zstd compressed frame header")
+          elsif declared != CONTENTSIZE_UNKNOWN && declared > max_decompressed_bytes.to_u64
+            raise Error.new(
+              "Decompressed zstd gRPC payload size #{declared} exceeds max_decompressed_bytes #{max_decompressed_bytes}"
+            )
+          end
+
+          dstream = LibZstd.create_dstream
+          raise Error.new("Failed to create ZSTD_DStream") if dstream.null?
+          begin
+            init_rc = LibZstd.init_dstream(dstream)
+            if LibZstd.is_error(init_rc) != 0
+              raise Error.new("Zstd init failed: #{String.new(LibZstd.get_error_name(init_rc))}")
+            end
+
+            out_io = IO::Memory.new
+            chunk = Bytes.new(16_384)
+            in_buf = LibZstd::InBuffer.new(
+              src: src.to_unsafe.as(Void*),
+              size: LibC::SizeT.new(src.size),
+              pos: LibC::SizeT.new(0),
+            )
+            total = 0_i64
+            last_ret = LibC::SizeT.new(1)
+
+            while in_buf.pos < in_buf.size
+              out_buf = LibZstd::OutBuffer.new(
+                dst: chunk.to_unsafe.as(Void*),
+                size: LibC::SizeT.new(chunk.size),
+                pos: LibC::SizeT.new(0),
+              )
+              ret = LibZstd.decompress_stream(dstream, pointerof(out_buf).as(Void*), pointerof(in_buf).as(Void*))
+              if LibZstd.is_error(ret) != 0
+                raise Error.new("Zstd decompression failed: #{String.new(LibZstd.get_error_name(ret))}")
+              end
+              last_ret = ret
+              produced = out_buf.pos.to_i64
+              if produced > 0
+                total += produced
+                if total > max_decompressed_bytes.to_i64
+                  raise Error.new(
+                    "Decompressed zstd gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
+                  )
+                end
+                out_io.write(chunk[0, produced.to_i32])
+              end
+            end
+
+            # Drain any buffered output remaining inside the decoder state
+            while last_ret > 0
+              out_buf = LibZstd::OutBuffer.new(
+                dst: chunk.to_unsafe.as(Void*),
+                size: LibC::SizeT.new(chunk.size),
+                pos: LibC::SizeT.new(0),
+              )
+              ret = LibZstd.decompress_stream(dstream, pointerof(out_buf).as(Void*), pointerof(in_buf).as(Void*))
+              if LibZstd.is_error(ret) != 0
+                raise Error.new("Zstd decompression failed: #{String.new(LibZstd.get_error_name(ret))}")
+              end
+              produced = out_buf.pos.to_i64
+              if produced > 0
+                total += produced
+                if total > max_decompressed_bytes.to_i64
+                  raise Error.new(
+                    "Decompressed zstd gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
+                  )
+                end
+                out_io.write(chunk[0, produced.to_i32])
+              else
+                break if ret == last_ret
+              end
+              last_ret = ret
+            end
+
+            raise Error.new("Truncated zstd frame in gRPC message") if last_ret != 0
+
+            out_io.to_slice
+          ensure
+            LibZstd.free_dstream(dstream)
+          end
+        end
+      end
+
+      # Bounded Gzip compression/decompression helper preventing zip bombs.
+      module Gzip
+        extend self
+
+        def compress(src : Bytes) : Bytes
+          io = IO::Memory.new
+          Compress::Gzip::Writer.open(io) { |gz| gz.write(src) }
+          io.to_slice
+        end
+
+        def decompress(src : Bytes, max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES) : Bytes
+          out_io = IO::Memory.new
+          buf = Bytes.new(16_384)
+          total = 0_i64
+          Compress::Gzip::Reader.open(IO::Memory.new(src, writable: false)) do |gz|
+            loop do
+              n = gz.read(buf)
+              break if n == 0
+              total += n.to_i64
+              if total > max_decompressed_bytes.to_i64
+                raise Error.new(
+                  "Decompressed gzip gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
+                )
+              end
+              out_io.write(buf[0, n])
+            end
+          end
+          out_io.to_slice
+        end
+      end
 
       struct Frame
         getter type : UInt8
@@ -491,6 +708,7 @@ module Querious
           m = 0
           loop do
             b = io.read_byte || raise Error.new("Unexpected EOF in HPACK integer")
+            raise Error.new("HPACK integer overflow") if m > 28
             val += ((b & 0x7F_u8).to_i32 << m)
             break if (b & 0x80_u8) == 0_u8
             m += 7
@@ -557,6 +775,35 @@ module Querious
         payload[1, end_pos - 1]
       end
 
+      def self.parse_settings(payload : Bytes) : Array({UInt16, UInt32})
+        unless payload.size % 6 == 0
+          raise FrameSizeError.new("SETTINGS payload size #{payload.size} is not a multiple of 6")
+        end
+        entries = Array({UInt16, UInt32}).new(payload.size // 6)
+        pos = 0
+        while pos < payload.size
+          id = IO::ByteFormat::BigEndian.decode(UInt16, payload[pos, 2])
+          val = IO::ByteFormat::BigEndian.decode(UInt32, payload[pos + 2, 4])
+          entries << {id, val}
+          pos += 6
+        end
+        entries
+      end
+
+      def self.parse_window_update(payload : Bytes) : UInt32
+        unless payload.size == 4
+          raise FrameSizeError.new("WINDOW_UPDATE payload size must be 4, got #{payload.size}")
+        end
+        IO::ByteFormat::BigEndian.decode(UInt32, payload) & 0x7FFF_FFFF_u32
+      end
+
+      def self.parse_rst_stream(payload : Bytes) : UInt32
+        unless payload.size == 4
+          raise FrameSizeError.new("RST_STREAM payload size must be 4, got #{payload.size}")
+        end
+        IO::ByteFormat::BigEndian.decode(UInt32, payload)
+      end
+
       def self.write_frame(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, payload : Bytes) : Nil
         len = payload.size
         hdr = StaticArray(UInt8, 9).new(0_u8)
@@ -575,13 +822,16 @@ module Querious
         io.flush
       end
 
-      def self.read_frame(io : IO) : Frame?
+      def self.read_frame(io : IO, max_frame_size : Int32 = MAX_MAX_FRAME_SIZE.to_i32) : Frame?
         hdr = uninitialized UInt8[9]
         n = io.read(hdr.to_slice)
         return nil if n == 0
         io.read_fully(hdr.to_slice[n..]) if n < 9
 
         len = (hdr[0].to_i32 << 16) | (hdr[1].to_i32 << 8) | hdr[2].to_i32
+        if len > max_frame_size
+          raise FrameSizeError.new("HTTP/2 frame length #{len} exceeds SETTINGS_MAX_FRAME_SIZE (#{max_frame_size})")
+        end
         type = hdr[3]
         flags = hdr[4]
         sid = ((hdr[5].to_u32 & 0x7F_u32) << 24) | (hdr[6].to_u32 << 16) | (hdr[7].to_u32 << 8) | hdr[8].to_u32
@@ -593,15 +843,25 @@ module Querious
 
       def self.write_settings(
         io : IO,
-        initial_window : UInt32 = 16_777_216_u32,
+        initial_window : UInt32 = DEFAULT_LOCAL_WINDOW,
         header_table_size : UInt32 = 4096_u32,
+        max_concurrent_streams : UInt32? = DEFAULT_MAX_CONCURRENT_STREAMS,
+        max_frame_size : UInt32? = nil,
       ) : Nil
-        buf = IO::Memory.new(12)
+        buf = IO::Memory.new(24)
         buf.write_bytes(SETTINGS_HEADER_TABLE_SIZE, IO::ByteFormat::BigEndian)
         buf.write_bytes(header_table_size, IO::ByteFormat::BigEndian)
-        # Large initial window size (16 MiB) for high-throughput columnar streams
+        if mcs = max_concurrent_streams
+          buf.write_bytes(SETTINGS_MAX_CONCURRENT_STREAMS, IO::ByteFormat::BigEndian)
+          buf.write_bytes(mcs, IO::ByteFormat::BigEndian)
+        end
         buf.write_bytes(SETTINGS_INITIAL_WINDOW, IO::ByteFormat::BigEndian)
         buf.write_bytes(initial_window, IO::ByteFormat::BigEndian)
+        if mfs = max_frame_size
+          clamped = mfs.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE)
+          buf.write_bytes(SETTINGS_MAX_FRAME_SIZE, IO::ByteFormat::BigEndian)
+          buf.write_bytes(clamped, IO::ByteFormat::BigEndian)
+        end
         write_frame(io, FRAME_SETTINGS, 0_u8, 0_u32, buf.to_slice)
       end
 
@@ -610,9 +870,61 @@ module Querious
       end
 
       def self.write_window_update(io : IO, stream_id : UInt32, increment : UInt32) : Nil
+        return if increment == 0_u32
         buf = IO::Memory.new(4)
         buf.write_bytes(increment & 0x7FFF_FFFF_u32, IO::ByteFormat::BigEndian)
         write_frame(io, FRAME_WINDOW_UPDATE, 0_u8, stream_id, buf.to_slice)
+      end
+
+      # Sends an initial stream-0 connection `WINDOW_UPDATE` expanding the peer's
+      # connection-level send window from RFC 7540's 65,535 default to `target_window`.
+      def self.write_initial_conn_window_update(io : IO, target_window : UInt32 = DEFAULT_LOCAL_WINDOW) : Nil
+        return if target_window <= RFC_INITIAL_WINDOW_SIZE.to_u32
+        increment = target_window - RFC_INITIAL_WINDOW_SIZE.to_u32
+        write_window_update(io, 0_u32, increment)
+      end
+
+      def self.write_rst_stream(io : IO, stream_id : UInt32, error_code : UInt32 = ERR_CANCEL) : Nil
+        buf = IO::Memory.new(4)
+        buf.write_bytes(error_code, IO::ByteFormat::BigEndian)
+        write_frame(io, FRAME_RST_STREAM, 0_u8, stream_id, buf.to_slice)
+      end
+
+      def self.write_goaway(
+        io : IO,
+        last_stream_id : UInt32 = 0_u32,
+        error_code : UInt32 = ERR_NO_ERROR,
+        debug : Bytes = Bytes.empty,
+      ) : Nil
+        buf = IO::Memory.new(8 + debug.size)
+        buf.write_bytes(last_stream_id & 0x7FFF_FFFF_u32, IO::ByteFormat::BigEndian)
+        buf.write_bytes(error_code, IO::ByteFormat::BigEndian)
+        buf.write(debug) unless debug.empty?
+        write_frame(io, FRAME_GOAWAY, 0_u8, 0_u32, buf.to_slice)
+      end
+
+      # Encodes a Protobuf payload into a 5-byte gRPC length-prefixed frame,
+      # optionally compressing with `"gzip"` or `"zstd"`.
+      def self.encode_grpc_message(proto_bytes : Bytes, compression : String? = nil) : Bytes
+        compressed_flag = 0_u8
+        body = case compression
+               when "gzip"
+                 compressed_flag = 1_u8
+                 Gzip.compress(proto_bytes)
+               when "zstd"
+                 compressed_flag = 1_u8
+                 Zstd.compress(proto_bytes)
+               when nil, "", "identity"
+                 proto_bytes
+               else
+                 raise UnsupportedError.new("Unsupported gRPC compression encoding: #{compression.inspect}")
+               end
+
+        framed = Bytes.new(5 + body.size)
+        framed[0] = compressed_flag
+        IO::ByteFormat::BigEndian.encode(body.size.to_u32, framed[1, 4])
+        body.copy_to(framed + 5) if body.size > 0
+        framed
       end
 
       # Encodes a Protobuf payload into a 5-byte gRPC length-prefixed frame
@@ -622,15 +934,15 @@ module Querious
         stream_id : UInt32,
         proto_bytes : Bytes,
         end_stream : Bool = false,
+        max_frame_size : Int32 = MAX_DATA_CHUNK,
+        compression : String? = nil,
       ) : Nil
-        framed = Bytes.new(5 + proto_bytes.size)
-        framed[0] = 0_u8 # compressed = false
-        IO::ByteFormat::BigEndian.encode(proto_bytes.size.to_u32, framed[1, 4])
-        proto_bytes.copy_to(framed + 5) if proto_bytes.size > 0
+        framed = encode_grpc_message(proto_bytes, compression)
+        chunk_cap = Math.max(1, max_frame_size)
 
         offset = 0
         while offset < framed.size
-          chunk_len = Math.min(MAX_DATA_CHUNK, framed.size - offset)
+          chunk_len = Math.min(chunk_cap, framed.size - offset)
           is_last = (offset + chunk_len) == framed.size
           flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
           write_frame(io, FRAME_DATA, flags, stream_id, framed[offset, chunk_len])
@@ -638,15 +950,332 @@ module Querious
         end
       end
 
+      # Thread/fiber-safe RFC 7540 HTTP/2 connection writer enforcing both
+      # connection-level and per-stream outbound flow-control windows and
+      # `SETTINGS_MAX_FRAME_SIZE` without head-of-line blocking or frame interleaving.
+      class ConnectionWriter
+        getter write_timeout : Time::Span?
+
+        @io : IO
+        @write_mutex = Mutex.new
+        @fc_mutex = Mutex.new
+        @conn_send_window : Int64 = RFC_INITIAL_WINDOW_SIZE
+        @peer_initial_window : Int64 = RFC_INITIAL_WINDOW_SIZE
+        @peer_max_frame_size : Int32 = MIN_MAX_FRAME_SIZE.to_i32
+        @peer_max_concurrent_streams : UInt32 = UInt32::MAX
+        @stream_windows = {} of UInt32 => Int64
+        @reset_streams = Set(UInt32).new
+        @waiters = [] of Channel(Nil)
+        @closed = Atomic(Bool).new(false)
+
+        def initialize(@io : IO, @write_timeout : Time::Span? = nil)
+        end
+
+        def conn_send_window : Int64
+          @fc_mutex.synchronize { @conn_send_window }
+        end
+
+        def peer_initial_window : Int64
+          @fc_mutex.synchronize { @peer_initial_window }
+        end
+
+        def peer_max_frame_size : Int32
+          @fc_mutex.synchronize { @peer_max_frame_size }
+        end
+
+        def peer_max_concurrent_streams : UInt32
+          @fc_mutex.synchronize { @peer_max_concurrent_streams }
+        end
+
+        def stream_send_window(stream_id : UInt32) : Int64
+          @fc_mutex.synchronize { @stream_windows[stream_id]? || @peer_initial_window }
+        end
+
+        def closed? : Bool
+          @closed.get
+        end
+
+        def close : Nil
+          return if @closed.swap(true)
+          @fc_mutex.synchronize { wake_waiters_locked }
+        end
+
+        def register_stream(stream_id : UInt32) : Nil
+          @fc_mutex.synchronize do
+            @stream_windows[stream_id] ||= @peer_initial_window
+            @reset_streams.delete(stream_id)
+          end
+        end
+
+        def finish_stream(stream_id : UInt32) : Nil
+          @fc_mutex.synchronize do
+            @stream_windows.delete(stream_id)
+            @reset_streams.delete(stream_id)
+          end
+        end
+
+        def on_stream_reset(stream_id : UInt32) : Nil
+          @fc_mutex.synchronize do
+            @reset_streams.add(stream_id)
+            @stream_windows.delete(stream_id)
+            wake_waiters_locked
+          end
+        end
+
+        def on_window_update(stream_id : UInt32, increment : UInt32) : Nil
+          raise ProtocolError.new("WINDOW_UPDATE increment must be > 0") if increment == 0_u32
+          @fc_mutex.synchronize do
+            if stream_id == 0_u32
+              new_win = @conn_send_window + increment.to_i64
+              if new_win > MAX_WINDOW_SIZE
+                raise FlowControlError.new("Connection send window overflow: #{new_win}")
+              end
+              @conn_send_window = new_win
+            else
+              cur = @stream_windows[stream_id]? || @peer_initial_window
+              new_win = cur + increment.to_i64
+              if new_win > MAX_WINDOW_SIZE
+                raise FlowControlError.new("Stream #{stream_id} send window overflow: #{new_win}")
+              end
+              @stream_windows[stream_id] = new_win
+            end
+            wake_waiters_locked
+          end
+        end
+
+        def on_peer_settings(entries : Array({UInt16, UInt32})) : Nil
+          @fc_mutex.synchronize do
+            entries.each do |id, val|
+              case id
+              when SETTINGS_INITIAL_WINDOW
+                if val.to_i64 > MAX_WINDOW_SIZE
+                  raise FlowControlError.new("SETTINGS_INITIAL_WINDOW_SIZE exceeds 2^31-1: #{val}")
+                end
+                delta = val.to_i64 - @peer_initial_window
+                @peer_initial_window = val.to_i64
+                @stream_windows.each_key do |sid|
+                  updated = @stream_windows[sid] + delta
+                  if updated > MAX_WINDOW_SIZE
+                    raise FlowControlError.new("Stream #{sid} window overflow after SETTINGS update")
+                  end
+                  @stream_windows[sid] = updated
+                end
+              when SETTINGS_MAX_FRAME_SIZE
+                if val < MIN_MAX_FRAME_SIZE || val > MAX_MAX_FRAME_SIZE
+                  raise ProtocolError.new("Invalid peer SETTINGS_MAX_FRAME_SIZE: #{val}")
+                end
+                @peer_max_frame_size = val.to_i32
+              when SETTINGS_MAX_CONCURRENT_STREAMS
+                @peer_max_concurrent_streams = val
+              end
+            end
+            wake_waiters_locked
+          end
+        end
+
+        def write_raw_preface_and_settings(
+          initial_window : UInt32 = DEFAULT_LOCAL_WINDOW,
+          max_concurrent_streams : UInt32? = DEFAULT_MAX_CONCURRENT_STREAMS,
+          max_frame_size : UInt32? = nil,
+        ) : Nil
+          @write_mutex.synchronize do
+            @io.write(PREFACE)
+            H2Grpc.write_settings(
+              @io,
+              initial_window: initial_window,
+              max_concurrent_streams: max_concurrent_streams,
+              max_frame_size: max_frame_size
+            )
+            H2Grpc.write_initial_conn_window_update(@io, initial_window)
+          end
+        end
+
+        def write_server_preface(
+          initial_window : UInt32 = DEFAULT_LOCAL_WINDOW,
+          max_concurrent_streams : UInt32? = DEFAULT_MAX_CONCURRENT_STREAMS,
+          max_frame_size : UInt32? = nil,
+        ) : Nil
+          @write_mutex.synchronize do
+            H2Grpc.write_settings(
+              @io,
+              initial_window: initial_window,
+              max_concurrent_streams: max_concurrent_streams,
+              max_frame_size: max_frame_size
+            )
+            H2Grpc.write_initial_conn_window_update(@io, initial_window)
+          end
+        end
+
+        def write_settings_ack : Nil
+          @write_mutex.synchronize { H2Grpc.write_settings_ack(@io) }
+        end
+
+        def write_ping_ack(payload : Bytes) : Nil
+          @write_mutex.synchronize { H2Grpc.write_frame(@io, FRAME_PING, FLAG_ACK, 0_u32, payload) }
+        end
+
+        def write_window_update(stream_id : UInt32, increment : UInt32) : Nil
+          return if increment == 0_u32
+          @write_mutex.synchronize { H2Grpc.write_window_update(@io, stream_id, increment) }
+        end
+
+        def write_rst_stream(stream_id : UInt32, error_code : UInt32 = ERR_CANCEL) : Nil
+          @write_mutex.synchronize { H2Grpc.write_rst_stream(@io, stream_id, error_code) }
+        end
+
+        def write_goaway(
+          last_stream_id : UInt32 = 0_u32,
+          error_code : UInt32 = ERR_NO_ERROR,
+          debug : Bytes = Bytes.empty,
+        ) : Nil
+          @write_mutex.synchronize { H2Grpc.write_goaway(@io, last_stream_id, error_code, debug) }
+        end
+
+        # Writes HEADERS (splitting into CONTINUATION frames if exceeding peer max_frame_size).
+        def write_headers(stream_id : UInt32, header_block : Bytes, end_stream : Bool = false) : Nil
+          max_sz = peer_max_frame_size
+          @write_mutex.synchronize do
+            if header_block.size <= max_sz
+              flags = FLAG_END_HEADERS | (end_stream ? FLAG_END_STREAM : 0_u8)
+              H2Grpc.write_frame(@io, FRAME_HEADERS, flags, stream_id, header_block)
+            else
+              offset = 0
+              first = true
+              while offset < header_block.size
+                chunk_len = Math.min(max_sz, header_block.size - offset)
+                is_last = (offset + chunk_len) == header_block.size
+                if first
+                  flags = (end_stream ? FLAG_END_STREAM : 0_u8) | (is_last ? FLAG_END_HEADERS : 0_u8)
+                  H2Grpc.write_frame(@io, FRAME_HEADERS, flags, stream_id, header_block[offset, chunk_len])
+                  first = false
+                else
+                  flags = is_last ? FLAG_END_HEADERS : 0_u8
+                  H2Grpc.write_frame(@io, FRAME_CONTINUATION, flags, stream_id, header_block[offset, chunk_len])
+                end
+                offset += chunk_len
+              end
+            end
+          end
+        end
+
+        # Writes a gRPC length-prefixed message over flow-controlled DATA frames.
+        def write_grpc_message(
+          stream_id : UInt32,
+          proto_bytes : Bytes,
+          end_stream : Bool = false,
+          compression : String? = nil,
+        ) : Nil
+          framed = H2Grpc.encode_grpc_message(proto_bytes, compression)
+          write_data(stream_id, framed, end_stream: end_stream)
+        end
+
+        # Writes `data` as one or more HTTP/2 DATA frames respecting both
+        # connection-level and per-stream flow-control windows and peer max_frame_size.
+        def write_data(stream_id : UInt32, data : Bytes, end_stream : Bool = false) : Nil
+          if data.empty?
+            flags = end_stream ? FLAG_END_STREAM : 0_u8
+            @write_mutex.synchronize do
+              H2Grpc.write_frame(@io, FRAME_DATA, flags, stream_id, Bytes.empty)
+            end
+            return
+          end
+
+          offset = 0
+          while offset < data.size
+            chunk_len = reserve_send_window(stream_id, data.size - offset)
+            is_last = (offset + chunk_len) == data.size
+            flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
+            @write_mutex.synchronize do
+              H2Grpc.write_frame(@io, FRAME_DATA, flags, stream_id, data[offset, chunk_len])
+            end
+            offset += chunk_len
+          end
+        end
+
+        private def reserve_send_window(stream_id : UInt32, wanted : Int32) : Int32
+          deadline = @write_timeout.try { |t| Time.instant + t }
+
+          loop do
+            wait_ch : Channel(Nil)? = nil
+
+            allocated = @fc_mutex.synchronize do
+              raise IO::Error.new("HTTP/2 connection closed") if @closed.get
+              if @reset_streams.includes?(stream_id)
+                raise Error.new("HTTP/2 stream #{stream_id} was reset by peer")
+              end
+
+              sw = @stream_windows[stream_id]?
+              if sw.nil?
+                sw = @peer_initial_window
+                @stream_windows[stream_id] = sw
+              end
+
+              avail = Math.min(@conn_send_window, sw)
+              if avail > 0
+                take = Math.min(Math.min(avail, @peer_max_frame_size.to_i64), wanted.to_i64).to_i32
+                @conn_send_window -= take
+                @stream_windows[stream_id] = sw - take
+                take
+              else
+                ch = Channel(Nil).new(1)
+                @waiters << ch
+                wait_ch = ch
+                0
+              end
+            end
+
+            return allocated if allocated > 0
+
+            ch = wait_ch.not_nil!
+            if dl = deadline
+              rem = dl - Time.instant
+              if rem <= Time::Span.zero
+                remove_waiter(ch)
+                raise IO::TimeoutError.new("Timed out waiting for HTTP/2 flow-control WINDOW_UPDATE")
+              end
+              select
+              when ch.receive?
+              when timeout(rem)
+                remove_waiter(ch)
+                raise IO::TimeoutError.new("Timed out waiting for HTTP/2 flow-control WINDOW_UPDATE")
+              end
+            else
+              ch.receive?
+            end
+          end
+        end
+
+        private def remove_waiter(ch : Channel(Nil)) : Nil
+          @fc_mutex.synchronize { @waiters.delete(ch) }
+        end
+
+        private def wake_waiters_locked : Nil
+          return if @waiters.empty?
+          @waiters.each do |ch|
+            ch.close unless ch.closed?
+          end
+          @waiters.clear
+        end
+      end
+
       # Extracts complete 5-byte length-prefixed gRPC messages from an accumulating buffer,
-      # optionally decompressing gzip-encoded payloads when `gzip: true`.
+      # enforcing `max_message_bytes` (preventing UInt32 -> Int32 negative-length overflow)
+      # and bounded `gzip` / `zstd` decompression (`max_decompressed_bytes`).
       class GrpcMessageDecoder
         property? gzip : Bool
+        property encoding : String?
+        getter max_message_bytes : Int32
+        getter max_decompressed_bytes : Int32
 
         @buf = IO::Memory.new
         @read_pos = 0
 
-        def initialize(@gzip : Bool = false)
+        def initialize(
+          @gzip : Bool = false,
+          @encoding : String? = nil,
+          @max_message_bytes : Int32 = DEFAULT_MAX_MESSAGE_BYTES,
+          @max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES,
+        )
         end
 
         def push(chunk : Bytes) : Nil
@@ -662,7 +1291,13 @@ module Querious
 
             raw = @buf.to_slice
             compressed = raw[@read_pos]
-            msg_len = IO::ByteFormat::BigEndian.decode(UInt32, raw[@read_pos + 1, 4]).to_i32
+            raw_len = IO::ByteFormat::BigEndian.decode(UInt32, raw[@read_pos + 1, 4])
+            if raw_len > @max_message_bytes.to_u32
+              raise Error.new(
+                "gRPC message length #{raw_len} exceeds max_message_bytes (#{@max_message_bytes})"
+              )
+            end
+            msg_len = raw_len.to_i32
             break if available < 5 + msg_len
 
             payload = Bytes.new(msg_len)
@@ -670,8 +1305,15 @@ module Querious
             @read_pos += 5 + msg_len
 
             if compressed == 1_u8
-              raise UnsupportedError.new("Compressed gRPC message received without gzip encoding enabled") unless @gzip
-              payload = Compress::Gzip::Reader.open(IO::Memory.new(payload, writable: false), &.getb_to_end)
+              enc = @encoding || (@gzip ? "gzip" : nil)
+              case enc
+              when "gzip"
+                payload = Gzip.decompress(payload, @max_decompressed_bytes)
+              when "zstd"
+                payload = Zstd.decompress(payload, @max_decompressed_bytes)
+              else
+                raise UnsupportedError.new("Compressed gRPC message received without gzip or zstd encoding enabled")
+              end
             elsif compressed != 0_u8
               raise Error.new("Invalid gRPC compression flag: #{compressed}")
             end
