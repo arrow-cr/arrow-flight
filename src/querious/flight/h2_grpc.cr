@@ -33,26 +33,26 @@ module Querious
       SETTINGS_MAX_HEADER_LIST_SIZE   = 0x6_u16
 
       # RFC 7540 Section 7 error codes
-      ERR_NO_ERROR            = 0x0_u32
-      ERR_PROTOCOL_ERROR      = 0x1_u32
-      ERR_INTERNAL_ERROR      = 0x2_u32
-      ERR_FLOW_CONTROL_ERROR  = 0x3_u32
-      ERR_SETTINGS_TIMEOUT    = 0x4_u32
-      ERR_STREAM_CLOSED       = 0x5_u32
-      ERR_FRAME_SIZE_ERROR    = 0x6_u32
-      ERR_REFUSED_STREAM      = 0x7_u32
-      ERR_CANCEL              = 0x8_u32
-      ERR_COMPRESSION_ERROR   = 0x9_u32
-      ERR_ENHANCE_YOUR_CALM   = 0xb_u32
+      ERR_NO_ERROR           = 0x0_u32
+      ERR_PROTOCOL_ERROR     = 0x1_u32
+      ERR_INTERNAL_ERROR     = 0x2_u32
+      ERR_FLOW_CONTROL_ERROR = 0x3_u32
+      ERR_SETTINGS_TIMEOUT   = 0x4_u32
+      ERR_STREAM_CLOSED      = 0x5_u32
+      ERR_FRAME_SIZE_ERROR   = 0x6_u32
+      ERR_REFUSED_STREAM     = 0x7_u32
+      ERR_CANCEL             = 0x8_u32
+      ERR_COMPRESSION_ERROR  = 0x9_u32
+      ERR_ENHANCE_YOUR_CALM  = 0xb_u32
 
-      MAX_DATA_CHUNK                 = 16_384
-      MIN_MAX_FRAME_SIZE             = 16_384_u32
-      MAX_MAX_FRAME_SIZE             = 16_777_215_u32
-      DEFAULT_MAX_FRAME_SIZE         = 1_048_576_u32
-      DEFAULT_MAX_CONCURRENT_STREAMS = 128_u32
-      RFC_INITIAL_WINDOW_SIZE        = 65_535_i64
+      MAX_DATA_CHUNK                 =          16_384
+      MIN_MAX_FRAME_SIZE             =      16_384_u32
+      MAX_MAX_FRAME_SIZE             =  16_777_215_u32
+      DEFAULT_MAX_FRAME_SIZE         =   1_048_576_u32
+      DEFAULT_MAX_CONCURRENT_STREAMS =         128_u32
+      RFC_INITIAL_WINDOW_SIZE        =      65_535_i64
       MAX_WINDOW_SIZE                = 0x7FFF_FFFF_i64
-      DEFAULT_LOCAL_WINDOW           = 16_777_216_u32
+      DEFAULT_LOCAL_WINDOW           =  16_777_216_u32
       DEFAULT_MAX_MESSAGE_BYTES      = 64 * 1024 * 1024
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
@@ -68,7 +68,6 @@ module Querious
       # Native libzstd bindings for gRPC `zstd` message compression/decompression.
       @[Link("zstd", pkg_config: "libzstd")]
       lib LibZstd
-
         struct InBuffer
           src : Void*
           size : LibC::SizeT
