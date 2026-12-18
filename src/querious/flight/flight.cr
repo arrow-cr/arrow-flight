@@ -156,6 +156,24 @@ module Querious
       end
     end
 
+    # Optional mixin for `RecordBatchStream`s that carry a pre-encoded Arrow IPC
+    # raw Flatbuffer `Message(Schema)` header (`FlightData.data_header`) so
+    # repeated prepared statement executions avoid re-encoding the schema.
+    module CachedFlightSchemaStream
+      abstract def cached_flight_schema_header : Bytes?
+
+      def bounded_flight_stream? : Bool
+        false
+      end
+    end
+
+    # Optional mixin for `FlightService`s that can indicate when a `DoGet` ticket
+    # targets a fast, bounded, in-memory prepared query safe to execute inline
+    # when no other RPCs are active on the connection.
+    module FastInlineDoGetService
+      abstract def fast_inline_bounded_ticket?(ticket_proto : Bytes) : Bool
+    end
+
     # Extensible Arrow Flight service handler contract.
     module FlightService
       abstract def get_flight_info(descriptor : FlightDescriptor) : FlightInfo
@@ -374,11 +392,25 @@ module Querious
         sockets.each { |s| s.close rescue nil }
       end
 
+      DEFAULT_RESP_HEADERS_BYTES = H2Grpc::Hpack.encode_headers([
+        {":status", "200"},
+        {"content-type", "application/grpc"},
+        {"grpc-accept-encoding", "identity, gzip, zstd"},
+      ])
+      ERROR_RESP_HEADERS_BYTES = H2Grpc::Hpack.encode_headers([
+        {":status", "200"},
+        {"content-type", "application/grpc"},
+      ])
+      OK_TRAILERS_BYTES = H2Grpc::Hpack.encode_headers([
+        {"grpc-status", "0"},
+      ])
+
       private class InboundStreamState
         getter path : String
         getter headers : Hash(String, String)
         getter decoder : H2Grpc::GrpcMessageDecoder
         getter messages : Array(Bytes)
+        property unacked_rx : UInt32 = 0_u32
 
         def initialize(
           @path : String,
@@ -393,6 +425,8 @@ module Querious
         @total_connections.add(1_i64)
         @sockets_mutex.synchronize { @active_sockets.add(raw_socket) }
         raw_socket.tcp_nodelay = true
+        raw_socket.sync = false
+        raw_socket.buffer_size = 65_536
         raw_socket.write_timeout = @write_timeout if @write_timeout
         raw_socket.read_timeout = @read_timeout if @read_timeout
 
@@ -405,6 +439,8 @@ module Querious
         begin
           if tls_ctx = @tls_context
             ssl_socket = OpenSSL::SSL::Socket::Server.new(raw_socket, tls_ctx)
+            ssl_socket.sync = false
+            ssl_socket.buffer_size = 65_536
             io = ssl_socket
           end
 
@@ -426,6 +462,8 @@ module Querious
           hpack_decoder = H2Grpc::Hpack::Decoder.new
           inbound_streams = {} of UInt32 => InboundStreamState
           last_stream_id = 0_u32
+          conn_unacked_rx = 0_u32
+          rx_window_threshold = Math.max(1_u32, @initial_window // 2_u32)
 
           pending_hdr_stream : UInt32? = nil
           pending_hdr_end_stream = false
@@ -530,15 +568,25 @@ module Querious
                 )
               end
             when H2Grpc::FRAME_DATA
-              if frame.payload.size > 0
-                conn_writer.write_window_update(0_u32, frame.payload.size.to_u32)
-                conn_writer.write_window_update(frame.stream_id, frame.payload.size.to_u32)
+              raw_len = frame.payload.size.to_u32
+              if raw_len > 0_u32
+                conn_unacked_rx &+= raw_len
+                if conn_unacked_rx >= rx_window_threshold
+                  conn_writer.write_window_update(0_u32, conn_unacked_rx)
+                  conn_unacked_rx = 0_u32
+                end
               end
               if st = inbound_streams[frame.stream_id]?
+                if raw_len > 0_u32 && !frame.end_stream?
+                  st.unacked_rx &+= raw_len
+                  if st.unacked_rx >= rx_window_threshold
+                    conn_writer.write_window_update(frame.stream_id, st.unacked_rx)
+                    st.unacked_rx = 0_u32
+                  end
+                end
                 begin
                   data = H2Grpc.strip_data_payload(frame)
-                  st.decoder.push(data)
-                  st.decoder.each_message { |m| st.messages << m }
+                  st.decoder.push_and_each_message(data) { |m| st.messages << m }
                 rescue ex
                   inbound_streams.delete(frame.stream_id)
                   spawn_error_response(conn_writer, frame.stream_id, "13", ex.message || ex.class.name)
@@ -630,6 +678,32 @@ module Querious
         active_mutex : Mutex,
         active_cancels : Hash(UInt32, CancellationToken),
       ) : Nil
+        # Fast inline execution for non-blocking unary GetFlightInfo or fast bounded
+        # prepared DoGet when peer flow-control window is large and no competing RPCs
+        # are active, eliminating per-RPC fiber spawn + cross-thread scheduling overhead.
+        inline_ok = if path == PATH_GET_FLIGHT_INFO && writer.peer_initial_window >= 4096
+                      true
+                    elsif path == PATH_DO_GET && writer.peer_initial_window >= 65_535 &&
+                          !req_messages.empty? &&
+                          (svc = @service).is_a?(FastInlineDoGetService) &&
+                          active_mutex.synchronize { active_cancels.empty? }
+                      svc.fast_inline_bounded_ticket?(req_messages[0])
+                    else
+                      false
+                    end
+
+        if inline_ok
+          cancel = CancellationToken.new
+          begin
+            dispatch_rpc(writer, stream_id, path, headers, req_messages, cancel)
+          rescue IO::Error | OpenSSL::SSL::Error
+            # Connection closed mid-RPC
+          ensure
+            writer.finish_stream(stream_id)
+          end
+          return
+        end
+
         cancel = CancellationToken.new
         active_mutex.synchronize { active_cancels[stream_id] = cancel }
 
@@ -681,36 +755,45 @@ module Querious
       ) : Nil
         authorized, auth_ctx = authenticate(headers)
         unless authorized
-          resp_hdrs = H2Grpc::Hpack.encode_headers([
-            {":status", "200"},
-            {"content-type", "application/grpc"},
-          ])
-          writer.write_headers(stream_id, resp_hdrs, end_stream: false)
+          writer.write_headers(stream_id, ERROR_RESP_HEADERS_BYTES, end_stream: false)
           send_trailers(writer, stream_id, "16", "Unauthenticated")
           return
         end
 
         resp_comp = negotiate_compression(headers)
-        hdr_list = [
-          {":status", "200"},
-          {"content-type", "application/grpc"},
-          {"grpc-accept-encoding", "identity, gzip, zstd"},
-        ]
-        hdr_list << {"grpc-encoding", resp_comp} if resp_comp
-        writer.write_headers(stream_id, H2Grpc::Hpack.encode_headers(hdr_list), end_stream: false)
+        resp_hdrs_bytes = if resp_comp
+                            H2Grpc::Hpack.encode_headers([
+                              {":status", "200"},
+                              {"content-type", "application/grpc"},
+                              {"grpc-accept-encoding", "identity, gzip, zstd"},
+                              {"grpc-encoding", resp_comp},
+                            ])
+                          else
+                            DEFAULT_RESP_HEADERS_BYTES
+                          end
 
         req_ctx = RequestContext.new(headers, auth_ctx, cancel)
+        headers_sent = false
 
         begin
           RequestContext.with_current(req_ctx) do
             case path
             when PATH_HANDSHAKE
+              writer.write_headers(stream_id, resp_hdrs_bytes, end_stream: false)
+              headers_sent = true
               # Return empty response stream + grpc-status: 0
             when PATH_GET_FLIGHT_INFO
               desc = FlightDescriptor.from_proto(req_messages[0])
               info = @service.get_flight_info(desc)
-              writer.write_grpc_message(stream_id, info.to_proto, compression: resp_comp)
+              unless cancel.cancelled?
+                writer.write_unary_grpc_response(
+                  stream_id, resp_hdrs_bytes, info.to_proto, OK_TRAILERS_BYTES, compression: resp_comp
+                )
+              end
+              return
             when PATH_LIST_FLIGHTS
+              writer.write_headers(stream_id, resp_hdrs_bytes, end_stream: false)
+              headers_sent = true
               criteria = req_messages.empty? ? Criteria.new : Criteria.from_proto(req_messages[0])
               @service.list_flights(criteria).each do |info|
                 break if cancel.cancelled?
@@ -720,8 +803,40 @@ module Querious
               ticket = Ticket.from_proto(req_messages[0])
               stream = @service.do_get(ticket)
               begin
-                schema_fd = FlightData.new(data_header: WireCodec.encode_flight_schema_header(stream.schema))
-                writer.write_grpc_message(stream_id, schema_fd.to_proto, compression: resp_comp)
+                schema_hdr = if stream.is_a?(CachedFlightSchemaStream)
+                               stream.cached_flight_schema_header || WireCodec.encode_flight_schema_header(stream.schema)
+                             else
+                               WireCodec.encode_flight_schema_header(stream.schema)
+                             end
+                schema_fd_proto = FlightData.new(data_header: schema_hdr).to_proto
+
+                if stream.is_a?(CachedFlightSchemaStream) && stream.bounded_flight_stream? &&
+                   writer.peer_initial_window >= 65_535
+                  # Fast path for bounded prepared statements: coalesce HEADERS + schema +
+                  # batch(es) + OK trailers into a single flushed TCP write!
+                  protos = [schema_fd_proto]
+                  stream.each_batch do |batch|
+                    begin
+                      break if cancel.cancelled?
+                      header, body = WireCodec.encode_flight_batch(batch, @pool)
+                      protos << FlightData.new(data_header: header, data_body: body).to_proto
+                    ensure
+                      batch.release
+                    end
+                  end
+                  unless cancel.cancelled?
+                    writer.write_multi_grpc_response(
+                      stream_id, resp_hdrs_bytes, protos, OK_TRAILERS_BYTES, compression: resp_comp
+                    )
+                    headers_sent = true
+                  end
+                  return
+                end
+
+                writer.write_headers_and_grpc_message(
+                  stream_id, resp_hdrs_bytes, schema_fd_proto, end_stream: false, compression: resp_comp
+                )
+                headers_sent = true
                 stream.each_batch do |batch|
                   begin
                     if cancel.cancelled?
@@ -757,12 +872,19 @@ module Querious
                   batches << WireCodec.decode_flight_batch(fd.data_header, fd.data_body, schema, @pool)
                 end
                 res = @service.do_put(desc, schema, batches)
-                writer.write_grpc_message(stream_id, res.to_proto, compression: resp_comp)
+                unless cancel.cancelled?
+                  writer.write_unary_grpc_response(
+                    stream_id, resp_hdrs_bytes, res.to_proto, OK_TRAILERS_BYTES, compression: resp_comp
+                  )
+                end
+                return
               rescue ex
                 batches.each(&.release)
                 raise ex
               end
             when PATH_DO_ACTION
+              writer.write_headers(stream_id, resp_hdrs_bytes, end_stream: false)
+              headers_sent = true
               action = Action.from_proto(req_messages[0])
               @service.do_action(action).each do |res|
                 break if cancel.cancelled?
@@ -774,14 +896,16 @@ module Querious
           end
 
           unless cancel.cancelled?
-            send_trailers(writer, stream_id, "0", "")
+            writer.write_headers(stream_id, OK_TRAILERS_BYTES, end_stream: true)
           end
         rescue ex : QueryCancelledError
           unless writer.closed?
+            writer.write_headers(stream_id, resp_hdrs_bytes, end_stream: false) unless headers_sent
             send_trailers(writer, stream_id, "1", ex.message || "Query cancelled") rescue nil
           end
         rescue ex
           unless writer.closed? || cancel.cancelled?
+            writer.write_headers(stream_id, resp_hdrs_bytes, end_stream: false) unless headers_sent
             send_trailers(writer, stream_id, "13", ex.message || ex.class.name) rescue nil
           end
         end
@@ -865,10 +989,21 @@ module Querious
         # when the queue is empty and a single multi-frame gRPC message is still
         # accumulating past the flow-control threshold.
         def push_data_frame(raw_frame_len : UInt32, data : Bytes, end_stream : Bool) : Bool
-          msgs = [] of Bytes
+          first_msg : Bytes? = nil
+          extra_msgs : Array(Bytes)? = nil
           unless data.empty?
-            @decoder.push(data)
-            @decoder.each_message { |m| msgs << m }
+            @decoder.push_and_each_message(data) do |m|
+              if first_msg.nil?
+                first_msg = m
+              else
+                arr = extra_msgs
+                unless arr
+                  arr = [first_msg.not_nil!]
+                  extra_msgs = arr
+                end
+                arr << m
+              end
+            end
           end
 
           window_inc = 0_u32
@@ -879,15 +1014,20 @@ module Querious
               @pending_partial_bytes &+= raw_frame_len
             end
 
-            unless msgs.empty?
+            if arr = extra_msgs
               total_wire = @pending_partial_bytes
               @pending_partial_bytes = 0_u32
-              per_msg = total_wire // msgs.size.to_u32
-              rem = total_wire % msgs.size.to_u32
-              msgs.each_with_index do |m, idx|
-                w = idx == msgs.size - 1 ? (per_msg + rem) : per_msg
+              per_msg = total_wire // arr.size.to_u32
+              rem = total_wire % arr.size.to_u32
+              arr.each_with_index do |m, idx|
+                w = idx == arr.size - 1 ? (per_msg + rem) : per_msg
                 @queue << {m.as(StreamEvent), w}
               end
+              signal_locked
+            elsif fm = first_msg
+              total_wire = @pending_partial_bytes
+              @pending_partial_bytes = 0_u32
+              @queue << {fm.as(StreamEvent), total_wire}
               signal_locked
             end
 
@@ -1041,6 +1181,7 @@ module Querious
       @hpack_decoder = H2Grpc::Hpack::Decoder.new
       @closed = Atomic(Bool).new(false)
       @stream_channel_capacity : Int32
+      @cached_req_headers = {} of String => Bytes
 
       def self.connect(
         host : String,
@@ -1060,12 +1201,16 @@ module Querious
       ) : FlightClient
         tcp = TCPSocket.new(host, port, connect_timeout: read_timeout)
         tcp.tcp_nodelay = true
+        tcp.sync = false
+        tcp.buffer_size = 65_536
         tcp.write_timeout = write_timeout if write_timeout
 
         if tls_ctx = tls_context
           configure_tls_alpn(tls_ctx) if configure_alpn
           tcp.read_timeout = read_timeout if read_timeout
           ssl = OpenSSL::SSL::Socket::Client.new(tcp, tls_ctx, hostname: host)
+          ssl.sync = false
+          ssl.buffer_size = 65_536
           # Enforce read_timeout per-stream in StreamReceiver rather than on the
           # shared multiplexed TCP socket so one timed-out stream never kills sibling streams.
           tcp.read_timeout = nil
@@ -1122,6 +1267,11 @@ module Querious
         if sock = @io.as?(TCPSocket)
           @raw_socket ||= sock
           sock.tcp_nodelay = true
+          sock.sync = false
+          sock.buffer_size = 65_536
+        end
+        [PATH_HANDSHAKE, PATH_GET_FLIGHT_INFO, PATH_LIST_FLIGHTS, PATH_DO_GET, PATH_DO_PUT, PATH_DO_ACTION].each do |p|
+          @cached_req_headers[p] = H2Grpc::Hpack.encode_headers(build_request_headers(p, nil))
         end
         @max_frame_size = @max_frame_size.clamp(H2Grpc::MIN_MAX_FRAME_SIZE, H2Grpc::MAX_MAX_FRAME_SIZE)
         @writer = H2Grpc::ConnectionWriter.new(@io, write_timeout: write_timeout)
@@ -1171,12 +1321,11 @@ module Querious
         pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
         headers : Hash(String, String)? = nil,
         on_close : Proc(Nil)? = nil,
+        known_schema : Columnar::Schema? = nil,
       ) : RecordBatchStream
-        sid, receiver = open_stream(PATH_DO_GET, headers)
-        begin
-          @writer.write_grpc_message(sid, ticket.to_proto, end_stream: true, compression: @compression)
+        sid, receiver = begin
+          open_stream_and_send(PATH_DO_GET, ticket.to_proto, headers)
         rescue ex
-          cancel_stream(sid, receiver)
           on_close.try(&.call)
           raise ex
         end
@@ -1190,8 +1339,12 @@ module Querious
         end
         case first_event
         when Bytes
-          first = FlightData.from_proto(first_event)
-          schema = WireCodec.decode_schema(first.data_header)
+          schema = if ks = known_schema
+                     ks
+                   else
+                     first = FlightData.from_proto(first_event)
+                     WireCodec.decode_schema(first.data_header)
+                   end
           StreamingFlightClientStream.new(schema, receiver, sid, self, pool, on_close)
         when StreamTrailer
           cleanup_stream(sid, receiver)
@@ -1310,12 +1463,24 @@ module Querious
         hdrs
       end
 
+      private def encoded_request_headers(
+        path : String,
+        extra_headers : Hash(String, String)?,
+      ) : Bytes
+        if extra_headers.nil?
+          if cached = @cached_req_headers[path]?
+            return cached
+          end
+        end
+        H2Grpc::Hpack.encode_headers(build_request_headers(path, extra_headers))
+      end
+
       private def open_stream(
         path : String,
         extra_headers : Hash(String, String)?,
       ) : {UInt32, StreamReceiver}
         raise IO::Error.new("FlightClient connection is closed") if @closed.get
-        encoded_hdrs = H2Grpc::Hpack.encode_headers(build_request_headers(path, extra_headers))
+        encoded_hdrs = encoded_request_headers(path, extra_headers)
         receiver = StreamReceiver.new(
           @stream_channel_capacity,
           @max_message_bytes,
@@ -1351,6 +1516,47 @@ module Querious
         {sid, receiver}
       end
 
+      # Opens a stream and writes HEADERS + single gRPC DATA(END_STREAM) in one flushed write.
+      private def open_stream_and_send(
+        path : String,
+        proto_bytes : Bytes,
+        extra_headers : Hash(String, String)?,
+      ) : {UInt32, StreamReceiver}
+        raise IO::Error.new("FlightClient connection is closed") if @closed.get
+        encoded_hdrs = encoded_request_headers(path, extra_headers)
+        receiver = StreamReceiver.new(
+          @stream_channel_capacity,
+          @max_message_bytes,
+          @max_decompressed_bytes,
+          initial_window: @initial_window,
+        )
+
+        sid = @stream_id_mutex.synchronize do
+          raise IO::Error.new("FlightClient connection is closed") if @closed.get
+          s = @next_stream_id
+          @next_stream_id += 2_u32
+          receiver.on_window_update = ->(inc : UInt32) do
+            unless @closed.get
+              @writer.write_window_update(s, inc) rescue nil
+            end
+            nil
+          end
+          @streams_mutex.synchronize { @streams[s] = receiver }
+          @writer.register_stream(s)
+          begin
+            @writer.write_headers_and_grpc_message(
+              s, encoded_hdrs, proto_bytes, end_stream: true, compression: @compression
+            )
+          rescue ex
+            cleanup_stream(s, receiver)
+            raise ex
+          end
+          s
+        end
+
+        {sid, receiver}
+      end
+
       private def cleanup_stream(sid : UInt32, receiver : StreamReceiver) : Nil
         @streams_mutex.synchronize { @streams.delete(sid) }
         @writer.finish_stream(sid)
@@ -1362,6 +1568,16 @@ module Querious
         req_protos : Array(Bytes),
         extra_headers : Hash(String, String)? = nil,
       ) : Array(Bytes)
+        if req_protos.size == 1
+          sid, receiver = open_stream_and_send(path, req_protos[0], extra_headers)
+          begin
+            return collect_stream_messages(path, sid, receiver)
+          rescue ex
+            cancel_stream(sid, receiver)
+            raise ex
+          end
+        end
+
         sid, receiver = open_stream(path, extra_headers)
         begin
           if req_protos.empty?
@@ -1412,6 +1628,8 @@ module Querious
           pending_hdr_stream : UInt32? = nil
           pending_hdr_end_stream = false
           pending_hdr_buf = IO::Memory.new
+          conn_unacked_rx = 0_u32
+          conn_window_threshold = Math.max(1_u32, @initial_window // 2_u32)
 
           begin
             loop do
@@ -1469,11 +1687,15 @@ module Querious
                   apply_response_headers(frame.stream_id, decoded_hdrs, end_stream)
                 end
               when H2Grpc::FRAME_DATA
-                if frame.payload.size > 0
-                  # Immediately replenish connection-level window (stream 0) so
-                  # sibling multiplexed streams never stall; per-stream WINDOW_UPDATE
-                  # is held back inside StreamReceiver until the consumer drains messages.
-                  @writer.write_window_update(0_u32, frame.payload.size.to_u32)
+                raw_len = frame.payload.size.to_u32
+                if raw_len > 0_u32
+                  # Coalesce connection-level WINDOW_UPDATEs (stream 0) to replenish
+                  # at half-window threshold rather than per-16KB frame.
+                  conn_unacked_rx &+= raw_len
+                  if conn_unacked_rx >= conn_window_threshold
+                    @writer.write_window_update(0_u32, conn_unacked_rx)
+                    conn_unacked_rx = 0_u32
+                  end
                 end
                 if rec = @streams_mutex.synchronize { @streams[frame.stream_id]? }
                   begin

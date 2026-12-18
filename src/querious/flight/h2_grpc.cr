@@ -48,7 +48,7 @@ module Querious
       MAX_DATA_CHUNK                 = 16_384
       MIN_MAX_FRAME_SIZE             = 16_384_u32
       MAX_MAX_FRAME_SIZE             = 16_777_215_u32
-      DEFAULT_MAX_FRAME_SIZE         = 16_384_u32
+      DEFAULT_MAX_FRAME_SIZE         = 1_048_576_u32
       DEFAULT_MAX_CONCURRENT_STREAMS = 128_u32
       RFC_INITIAL_WINDOW_SIZE        = 65_535_i64
       MAX_WINDOW_SIZE                = 0x7FFF_FFFF_i64
@@ -605,34 +605,47 @@ module Querious
           end
 
           def decode(bytes : Bytes) : Hash(String, String)
-            result = {} of String => String
-            io = IO::Memory.new(bytes, writable: false)
-            while io.pos < bytes.size
-              b = io.read_byte.not_nil!
+            result = Hash(String, String).new(initial_capacity: 8)
+            ptr = bytes.to_unsafe
+            total = bytes.size
+            pos = 0
+            while pos < total
+              b = ptr[pos]
+              pos += 1
               if (b & 0x80_u8) != 0_u8
                 # Indexed Header Field (Section 6.1)
-                idx = Hpack.read_int(io, b, 7)
+                idx, pos = Hpack.read_int_ptr(ptr, pos, total, b, 7)
                 if pair = lookup(idx)
                   result[pair[0]] = pair[1]
                 end
               elsif (b & 0x40_u8) != 0_u8
                 # Literal Header Field with Incremental Indexing (Section 6.2.1)
-                idx = Hpack.read_int(io, b, 6)
-                name = idx == 0 ? Hpack.read_hpack_string(io) : (lookup(idx).try(&.[0]) || "")
-                val = Hpack.read_hpack_string(io)
+                idx, pos = Hpack.read_int_ptr(ptr, pos, total, b, 6)
+                name = if idx == 0
+                         s, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
+                         s
+                       else
+                         lookup(idx).try(&.[0]) || ""
+                       end
+                val, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
                 unless name.empty?
                   insert(name, val)
                   result[name] = val
                 end
               elsif (b & 0xE0_u8) == 0x20_u8
                 # Dynamic Table Size Update (Section 6.3)
-                new_size = Hpack.read_int(io, b, 5)
+                new_size, pos = Hpack.read_int_ptr(ptr, pos, total, b, 5)
                 update_max_table_size(new_size)
               else
                 # Literal without Indexing (0x00, Section 6.2.2) or Never Indexed (0x10, Section 6.2.3)
-                idx = Hpack.read_int(io, b, 4)
-                name = idx == 0 ? Hpack.read_hpack_string(io) : (lookup(idx).try(&.[0]) || "")
-                val = Hpack.read_hpack_string(io)
+                idx, pos = Hpack.read_int_ptr(ptr, pos, total, b, 4)
+                name = if idx == 0
+                         s, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
+                         s
+                       else
+                         lookup(idx).try(&.[0]) || ""
+                       end
+                val, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
                 result[name] = val unless name.empty?
               end
             end
@@ -676,18 +689,74 @@ module Querious
         end
 
         def encode_headers(headers : Array({String, String})) : Bytes
-          io = IO::Memory.new
+          io = IO::Memory.new(128)
           headers.each do |name, value|
-            # Literal Header Field without Indexing - New Name (0x00 prefix)
-            io.write_byte(0x00_u8)
-            write_hpack_string(io, name)
-            write_hpack_string(io, value)
+            # Use RFC 7541 Appendix A Static Table indexed representations for hot gRPC headers
+            if name == ":method" && value == "POST"
+              io.write_byte(0x83_u8)
+            elsif name == ":scheme" && value == "http"
+              io.write_byte(0x86_u8)
+            elsif name == ":scheme" && value == "https"
+              io.write_byte(0x87_u8)
+            elsif name == ":status" && value == "200"
+              io.write_byte(0x88_u8)
+            elsif name == ":path"
+              # Literal without Indexing, static name index 4 (:path)
+              io.write_byte(0x04_u8)
+              write_hpack_string(io, value)
+            elsif name == "content-type"
+              # Literal without Indexing, static name index 31 (content-type)
+              io.write_byte(0x0F_u8)
+              io.write_byte(0x10_u8) # 31 - 15 = 16
+              write_hpack_string(io, value)
+            else
+              # Literal Header Field without Indexing - New Name (0x00 prefix)
+              io.write_byte(0x00_u8)
+              write_hpack_string(io, name)
+              write_hpack_string(io, value)
+            end
           end
           io.to_slice
         end
 
         def decode_headers(bytes : Bytes) : Hash(String, String)
           Decoder.new.decode(bytes)
+        end
+
+        def read_hpack_string_ptr(ptr : Pointer(UInt8), pos : Int32, total : Int32) : {String, Int32}
+          raise Error.new("Unexpected EOF in HPACK string") if pos >= total
+          first = ptr[pos]
+          pos += 1
+          huffman = (first & 0x80_u8) != 0_u8
+          len, pos = read_int_ptr(ptr, pos, total, first, 7)
+          return {"", pos} if len == 0
+          raise Error.new("Unexpected EOF in HPACK string") if pos + len > total
+          str = if huffman
+                  Huffman.decode(Slice.new(ptr + pos, len))
+                elsif len == 1 && ptr[pos] == '0'.ord.to_u8
+                  "0"
+                else
+                  String.new(ptr + pos, len)
+                end
+          {str, pos + len}
+        end
+
+        def read_int_ptr(ptr : Pointer(UInt8), pos : Int32, total : Int32, first : UInt8, prefix_bits : Int32) : {Int32, Int32}
+          max_prefix = (1 << prefix_bits) - 1
+          val = (first & max_prefix.to_u8).to_i32
+          return {val, pos} if val < max_prefix
+
+          m = 0
+          loop do
+            raise Error.new("Unexpected EOF in HPACK integer") if pos >= total
+            b = ptr[pos]
+            pos += 1
+            raise Error.new("HPACK integer overflow") if m > 28
+            val += ((b & 0x7F_u8).to_i32 << m)
+            break if (b & 0x80_u8) == 0_u8
+            m += 7
+          end
+          {val, pos}
         end
 
         def read_hpack_string(io : IO) : String
@@ -804,9 +873,9 @@ module Querious
         IO::ByteFormat::BigEndian.decode(UInt32, payload)
       end
 
-      def self.write_frame(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, payload : Bytes) : Nil
+      def self.write_frame_unflushed(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, payload : Bytes) : Nil
         len = payload.size
-        hdr = StaticArray(UInt8, 9).new(0_u8)
+        hdr = uninitialized UInt8[9]
         hdr[0] = ((len >> 16) & 0xFF).to_u8
         hdr[1] = ((len >> 8) & 0xFF).to_u8
         hdr[2] = (len & 0xFF).to_u8
@@ -819,6 +888,35 @@ module Querious
         hdr[8] = (sid & 0xFF).to_u8
         io.write(hdr.to_slice)
         io.write(payload) if len > 0
+      end
+
+      def self.write_frame_two_parts_unflushed(
+        io : IO,
+        type : UInt8,
+        flags : UInt8,
+        stream_id : UInt32,
+        part1 : Bytes,
+        part2 : Bytes,
+      ) : Nil
+        len = part1.size + part2.size
+        hdr = uninitialized UInt8[9]
+        hdr[0] = ((len >> 16) & 0xFF).to_u8
+        hdr[1] = ((len >> 8) & 0xFF).to_u8
+        hdr[2] = (len & 0xFF).to_u8
+        hdr[3] = type
+        hdr[4] = flags
+        sid = stream_id & 0x7FFF_FFFF_u32
+        hdr[5] = ((sid >> 24) & 0xFF).to_u8
+        hdr[6] = ((sid >> 16) & 0xFF).to_u8
+        hdr[7] = ((sid >> 8) & 0xFF).to_u8
+        hdr[8] = (sid & 0xFF).to_u8
+        io.write(hdr.to_slice)
+        io.write(part1) unless part1.empty?
+        io.write(part2) unless part2.empty?
+      end
+
+      def self.write_frame(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, payload : Bytes) : Nil
+        write_frame_unflushed(io, type, flags, stream_id, payload)
         io.flush
       end
 
@@ -1135,38 +1233,228 @@ module Querious
         def write_headers(stream_id : UInt32, header_block : Bytes, end_stream : Bool = false) : Nil
           max_sz = peer_max_frame_size
           @write_mutex.synchronize do
-            if header_block.size <= max_sz
-              flags = FLAG_END_HEADERS | (end_stream ? FLAG_END_STREAM : 0_u8)
-              H2Grpc.write_frame(@io, FRAME_HEADERS, flags, stream_id, header_block)
-            else
-              offset = 0
-              first = true
-              while offset < header_block.size
-                chunk_len = Math.min(max_sz, header_block.size - offset)
-                is_last = (offset + chunk_len) == header_block.size
-                if first
-                  flags = (end_stream ? FLAG_END_STREAM : 0_u8) | (is_last ? FLAG_END_HEADERS : 0_u8)
-                  H2Grpc.write_frame(@io, FRAME_HEADERS, flags, stream_id, header_block[offset, chunk_len])
-                  first = false
-                else
-                  flags = is_last ? FLAG_END_HEADERS : 0_u8
-                  H2Grpc.write_frame(@io, FRAME_CONTINUATION, flags, stream_id, header_block[offset, chunk_len])
-                end
-                offset += chunk_len
-              end
-            end
+            write_headers_locked(stream_id, header_block, end_stream, max_sz)
+            @io.flush
           end
         end
 
-        # Writes a gRPC length-prefixed message over flow-controlled DATA frames.
+        # Writes HEADERS + a single gRPC message atomically in one flushed TCP write
+        # (fast path for unary/DoGet requests and response headers + schema).
+        def write_headers_and_grpc_message(
+          stream_id : UInt32,
+          header_block : Bytes,
+          proto_bytes : Bytes,
+          end_stream : Bool = false,
+          compression : String? = nil,
+        ) : Nil
+          compressed_flag, body = prepare_grpc_body(proto_bytes, compression)
+          total_len = 5 + body.size
+          max_sz = peer_max_frame_size
+
+          if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
+            grpc_hdr = uninitialized UInt8[5]
+            grpc_hdr[0] = compressed_flag
+            IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+            data_flags = end_stream ? FLAG_END_STREAM : 0_u8
+            @write_mutex.synchronize do
+              write_headers_locked(stream_id, header_block, false, max_sz)
+              H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, data_flags, stream_id, grpc_hdr.to_slice, body)
+              @io.flush
+            end
+            return
+          end
+
+          # Fallback when payload exceeds peer_max_frame_size or available flow-control window
+          @write_mutex.synchronize do
+            write_headers_locked(stream_id, header_block, false, max_sz)
+            @io.flush
+          end
+          write_grpc_body(stream_id, compressed_flag, body, end_stream: end_stream)
+        end
+
+        # Writes response HEADERS + single gRPC message + trailer HEADERS(END_STREAM)
+        # in one single flushed TCP write when the message fits in the send window.
+        def write_unary_grpc_response(
+          stream_id : UInt32,
+          resp_headers : Bytes,
+          proto_bytes : Bytes,
+          trailers : Bytes,
+          compression : String? = nil,
+        ) : Nil
+          compressed_flag, body = prepare_grpc_body(proto_bytes, compression)
+          total_len = 5 + body.size
+          max_sz = peer_max_frame_size
+
+          if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
+            grpc_hdr = uninitialized UInt8[5]
+            grpc_hdr[0] = compressed_flag
+            IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+            @write_mutex.synchronize do
+              write_headers_locked(stream_id, resp_headers, false, max_sz)
+              H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, 0_u8, stream_id, grpc_hdr.to_slice, body)
+              write_headers_locked(stream_id, trailers, true, max_sz)
+              @io.flush
+            end
+            return
+          end
+
+          @write_mutex.synchronize do
+            write_headers_locked(stream_id, resp_headers, false, max_sz)
+            @io.flush
+          end
+          write_grpc_body(stream_id, compressed_flag, body, end_stream: false)
+          write_headers(stream_id, trailers, end_stream: true)
+        end
+
+        # Writes response HEADERS + multiple gRPC messages + trailer HEADERS(END_STREAM)
+        # atomically in ONE single flushed TCP write when all messages fit in the send window.
+        def write_multi_grpc_response(
+          stream_id : UInt32,
+          resp_headers : Bytes,
+          proto_messages : Array(Bytes),
+          trailers : Bytes,
+          compression : String? = nil,
+        ) : Nil
+          max_sz = peer_max_frame_size
+          prepared = Array({UInt8, Bytes}).new(proto_messages.size) do |i|
+            prepare_grpc_body(proto_messages[i], compression)
+          end
+          total_data = 0
+          all_fit_frame = true
+          prepared.each do |_, body|
+            fl = 5 + body.size
+            all_fit_frame = false if fl > max_sz
+            total_data += fl
+          end
+
+          if all_fit_frame && (total_data == 0 || try_reserve_send_window_exact(stream_id, total_data))
+            grpc_hdr = uninitialized UInt8[5]
+            @write_mutex.synchronize do
+              write_headers_locked(stream_id, resp_headers, false, max_sz)
+              prepared.each do |cflag, body|
+                grpc_hdr[0] = cflag
+                IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+                H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, 0_u8, stream_id, grpc_hdr.to_slice, body)
+              end
+              write_headers_locked(stream_id, trailers, true, max_sz)
+              @io.flush
+            end
+            return
+          end
+
+          # Fallback: stream individually with full flow control
+          @write_mutex.synchronize do
+            write_headers_locked(stream_id, resp_headers, false, max_sz)
+            @io.flush
+          end
+          prepared.each do |cflag, body|
+            write_grpc_body(stream_id, cflag, body, end_stream: false)
+          end
+          write_headers(stream_id, trailers, end_stream: true)
+        end
+
+        # Writes a gRPC length-prefixed message over flow-controlled DATA frames
+        # without copying `proto_bytes` when uncompressed.
         def write_grpc_message(
           stream_id : UInt32,
           proto_bytes : Bytes,
           end_stream : Bool = false,
           compression : String? = nil,
         ) : Nil
-          framed = H2Grpc.encode_grpc_message(proto_bytes, compression)
-          write_data(stream_id, framed, end_stream: end_stream)
+          compressed_flag, body = prepare_grpc_body(proto_bytes, compression)
+          write_grpc_body(stream_id, compressed_flag, body, end_stream: end_stream)
+        end
+
+        private def prepare_grpc_body(proto_bytes : Bytes, compression : String?) : {UInt8, Bytes}
+          case compression
+          when "gzip"
+            {1_u8, Gzip.compress(proto_bytes)}
+          when "zstd"
+            {1_u8, Zstd.compress(proto_bytes)}
+          when nil, "", "identity"
+            {0_u8, proto_bytes}
+          else
+            raise UnsupportedError.new("Unsupported gRPC compression encoding: #{compression.inspect}")
+          end
+        end
+
+        private def write_grpc_body(
+          stream_id : UInt32,
+          compressed_flag : UInt8,
+          body : Bytes,
+          end_stream : Bool,
+        ) : Nil
+          grpc_hdr = uninitialized UInt8[5]
+          grpc_hdr[0] = compressed_flag
+          IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+          total = 5 + body.size
+
+          # Fast path: reserve chunks and coalesce flush at the end of the message
+          first_chunk = reserve_send_window(stream_id, total)
+          if first_chunk >= 5
+            body_in_first = first_chunk - 5
+            is_last = (body_in_first == body.size)
+            flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
+            @write_mutex.synchronize do
+              H2Grpc.write_frame_two_parts_unflushed(
+                @io, FRAME_DATA, flags, stream_id, grpc_hdr.to_slice, body[0, body_in_first]
+              )
+              @io.flush if is_last
+            end
+            return if is_last
+
+            offset = body_in_first
+            while offset < body.size
+              # Try non-blocking reserve first; flush before blocking if window is exhausted
+              chunk_len = try_reserve_send_window(stream_id, body.size - offset)
+              if chunk_len == 0
+                @write_mutex.synchronize { @io.flush }
+                chunk_len = reserve_send_window(stream_id, body.size - offset)
+              end
+              is_last = (offset + chunk_len) == body.size
+              flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
+              @write_mutex.synchronize do
+                H2Grpc.write_frame_unflushed(@io, FRAME_DATA, flags, stream_id, body[offset, chunk_len])
+                @io.flush if is_last
+              end
+              offset += chunk_len
+            end
+          else
+            # Tiny flow-control window (< 5 bytes): fall back to contiguous framed buffer
+            framed = Bytes.new(total)
+            grpc_hdr.to_slice.copy_to(framed)
+            body.copy_to(framed + 5) if body.size > 0
+            # First chunk already reserved above
+            is_last = first_chunk == total
+            flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
+            @write_mutex.synchronize do
+              H2Grpc.write_frame(@io, FRAME_DATA, flags, stream_id, framed[0, first_chunk])
+            end
+            write_data(stream_id, framed[first_chunk..], end_stream: end_stream) unless is_last
+          end
+        end
+
+        private def write_headers_locked(stream_id : UInt32, header_block : Bytes, end_stream : Bool, max_sz : Int32) : Nil
+          if header_block.size <= max_sz
+            flags = FLAG_END_HEADERS | (end_stream ? FLAG_END_STREAM : 0_u8)
+            H2Grpc.write_frame_unflushed(@io, FRAME_HEADERS, flags, stream_id, header_block)
+          else
+            offset = 0
+            first = true
+            while offset < header_block.size
+              chunk_len = Math.min(max_sz, header_block.size - offset)
+              is_last = (offset + chunk_len) == header_block.size
+              if first
+                flags = (end_stream ? FLAG_END_STREAM : 0_u8) | (is_last ? FLAG_END_HEADERS : 0_u8)
+                H2Grpc.write_frame_unflushed(@io, FRAME_HEADERS, flags, stream_id, header_block[offset, chunk_len])
+                first = false
+              else
+                flags = is_last ? FLAG_END_HEADERS : 0_u8
+                H2Grpc.write_frame_unflushed(@io, FRAME_CONTINUATION, flags, stream_id, header_block[offset, chunk_len])
+              end
+              offset += chunk_len
+            end
+          end
         end
 
         # Writes `data` as one or more HTTP/2 DATA frames respecting both
@@ -1182,13 +1470,60 @@ module Querious
 
           offset = 0
           while offset < data.size
-            chunk_len = reserve_send_window(stream_id, data.size - offset)
+            chunk_len = try_reserve_send_window(stream_id, data.size - offset)
+            if chunk_len == 0
+              @write_mutex.synchronize { @io.flush } if offset > 0
+              chunk_len = reserve_send_window(stream_id, data.size - offset)
+            end
             is_last = (offset + chunk_len) == data.size
             flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
             @write_mutex.synchronize do
-              H2Grpc.write_frame(@io, FRAME_DATA, flags, stream_id, data[offset, chunk_len])
+              H2Grpc.write_frame_unflushed(@io, FRAME_DATA, flags, stream_id, data[offset, chunk_len])
+              @io.flush if is_last
             end
             offset += chunk_len
+          end
+        end
+
+        private def try_reserve_send_window_exact(stream_id : UInt32, wanted : Int32) : Bool
+          @fc_mutex.synchronize do
+            return false if @closed.get || @reset_streams.includes?(stream_id)
+            sw = @stream_windows[stream_id]?
+            if sw.nil?
+              sw = @peer_initial_window
+              @stream_windows[stream_id] = sw
+            end
+            avail = Math.min(@conn_send_window, sw)
+            if avail >= wanted.to_i64
+              @conn_send_window -= wanted
+              @stream_windows[stream_id] = sw - wanted
+              true
+            else
+              false
+            end
+          end
+        end
+
+        private def try_reserve_send_window(stream_id : UInt32, wanted : Int32) : Int32
+          @fc_mutex.synchronize do
+            raise IO::Error.new("HTTP/2 connection closed") if @closed.get
+            if @reset_streams.includes?(stream_id)
+              raise Error.new("HTTP/2 stream #{stream_id} was reset by peer")
+            end
+            sw = @stream_windows[stream_id]?
+            if sw.nil?
+              sw = @peer_initial_window
+              @stream_windows[stream_id] = sw
+            end
+            avail = Math.min(@conn_send_window, sw)
+            if avail > 0
+              take = Math.min(Math.min(avail, @peer_max_frame_size.to_i64), wanted.to_i64).to_i32
+              @conn_send_window -= take
+              @stream_windows[stream_id] = sw - take
+              take
+            else
+              0
+            end
           end
         end
 
@@ -1269,6 +1604,11 @@ module Querious
 
         @buf = IO::Memory.new
         @read_pos = 0
+        # Direct exact-sized assembly buffer for multi-frame uncompressed messages
+        # (eliminates repeated IO::Memory doubling/memcpy on 16 KiB frame boundaries).
+        @asm_buf : Bytes? = nil
+        @asm_filled : Int32 = 0
+        @asm_compressed : UInt8 = 0_u8
 
         def initialize(
           @gzip : Bool = false,
@@ -1282,6 +1622,88 @@ module Querious
           return if chunk.empty?
           @buf.seek(0, IO::Seek::End)
           @buf.write(chunk)
+        end
+
+        # Zero-copy fast path when a complete uncompressed message arrives in a single
+        # DATA frame, plus exact-sized direct assembly for multi-frame messages.
+        def push_and_each_message(chunk : Bytes, &) : Nil
+          cur = chunk
+          while !cur.empty?
+            # Fast continuation of an in-flight multi-frame message assembly
+            if abuf = @asm_buf
+              rem = abuf.size - @asm_filled
+              if cur.size <= rem
+                cur.copy_to(abuf + @asm_filled)
+                @asm_filled += cur.size
+                if @asm_filled == abuf.size
+                  cflag = @asm_compressed
+                  @asm_buf = nil
+                  @asm_filled = 0
+                  yield decode_assembled_payload(abuf, cflag)
+                end
+                return
+              else
+                # Chunk finishes current message AND starts next message
+                cur[0, rem].copy_to(abuf + @asm_filled)
+                cflag = @asm_compressed
+                @asm_buf = nil
+                @asm_filled = 0
+                yield decode_assembled_payload(abuf, cflag)
+                cur = cur[rem..]
+                next
+              end
+            end
+
+            if @buf.size == 0 && @read_pos == 0 && cur.size >= 5
+              compressed = cur[0]
+              raw_len = IO::ByteFormat::BigEndian.decode(UInt32, cur[1, 4])
+              if raw_len > @max_message_bytes.to_u32
+                raise Error.new(
+                  "gRPC message length #{raw_len} exceeds max_message_bytes (#{@max_message_bytes})"
+                )
+              end
+              msg_len = raw_len.to_i32
+              if 5 + msg_len == cur.size
+                if compressed == 0_u8
+                  yield cur[5, msg_len]
+                  return
+                elsif compressed == 1_u8
+                  yield decode_assembled_payload(cur[5, msg_len], compressed)
+                  return
+                end
+              elsif 5 + msg_len > cur.size && (compressed == 0_u8 || compressed == 1_u8)
+                # Allocate exact final payload size ONCE and fill directly across subsequent frames
+                target = Bytes.new(msg_len)
+                avail_body = cur.size - 5
+                cur[5, avail_body].copy_to(target) if avail_body > 0
+                @asm_buf = target
+                @asm_filled = avail_body
+                @asm_compressed = compressed
+                return
+              end
+            end
+            push(cur)
+            each_message { |m| yield m }
+            return
+          end
+        end
+
+        private def decode_assembled_payload(payload : Bytes, compressed : UInt8) : Bytes
+          if compressed == 0_u8
+            payload
+          elsif compressed == 1_u8
+            enc = @encoding || (@gzip ? "gzip" : nil)
+            case enc
+            when "gzip"
+              Gzip.decompress(payload, @max_decompressed_bytes)
+            when "zstd"
+              Zstd.decompress(payload, @max_decompressed_bytes)
+            else
+              raise UnsupportedError.new("Compressed gRPC message received without gzip or zstd encoding enabled")
+            end
+          else
+            raise Error.new("Invalid gRPC compression flag: #{compressed}")
+          end
         end
 
         def each_message(&) : Nil
@@ -1299,6 +1721,15 @@ module Querious
             end
             msg_len = raw_len.to_i32
             break if available < 5 + msg_len
+
+            if compressed == 0_u8 && @read_pos == 0 && 5 + msg_len == @buf.size
+              # Transfer ownership of the exact-sized accumulated buffer with zero copy!
+              payload = raw[5, msg_len]
+              @buf = IO::Memory.new
+              @read_pos = 0
+              yield payload
+              return
+            end
 
             payload = Bytes.new(msg_len)
             raw[@read_pos + 5, msg_len].copy_to(payload) if msg_len > 0
