@@ -1259,5 +1259,35 @@ describe "Querious Arrow Flight HTTP/2 gRPC Server & Client" do
         end
       end
     end
+
+    it "fast-fails FlightClientPool dials during dial_failure_backoff after a connection error" do
+      with_checked_pool do |pool|
+        # Bind an ephemeral port and immediately close it so connections are refused cleanly.
+        probe = TCPServer.new("127.0.0.1", 0)
+        dead_port = probe.local_address.port
+        probe.close
+
+        fpool = Querious::Flight::FlightClientPool.new(
+          read_timeout: 500.milliseconds,
+          write_timeout: 500.milliseconds,
+          dial_failure_backoff: 2.seconds,
+        )
+        begin
+          ticket = Querious::Flight::Ticket.new("sql:SELECT 1")
+          expect_raises(Exception) do
+            fpool.do_get("127.0.0.1", dead_port, ticket, pool)
+          end
+
+          # Second call within the backoff window must fast-fail immediately via the circuit breaker.
+          t0 = Time.instant
+          expect_raises(IO::Error, /dial-failure backoff/) do
+            fpool.do_get("127.0.0.1", dead_port, ticket, pool)
+          end
+          (Time.instant - t0).should be < 200.milliseconds
+        ensure
+          fpool.close
+        end
+      end
+    end
   end
 end

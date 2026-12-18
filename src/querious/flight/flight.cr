@@ -1666,11 +1666,13 @@ module Querious
       getter headers : Hash(String, String)
       getter read_timeout : Time::Span?
       getter write_timeout : Time::Span?
+      getter dial_failure_backoff : Time::Span
       getter compression : String?
 
       @mutex = Mutex.new
       @conns = {} of String => Array(PooledConnection)
       @dial_mutexes = {} of String => Mutex
+      @failed_dial_until = {} of String => Time::Instant
       @closed = Atomic(Bool).new(false)
 
       def initialize(
@@ -1683,6 +1685,7 @@ module Querious
         @write_timeout : Time::Span? = nil,
         @compression : String? = nil,
         @max_streams_per_conn : Int32 = DEFAULT_MAX_STREAMS_PER_CONN,
+        @dial_failure_backoff : Time::Span = Time::Span.zero,
       )
         raise ArgumentError.new("max_per_endpoint must be >= 1") if @max_per_endpoint < 1
         raise ArgumentError.new("max_streams_per_conn must be >= 1") if @max_streams_per_conn < 1
@@ -1745,7 +1748,10 @@ module Querious
           release_once(key, entry, released)
           result
         rescue ex : IO::TimeoutError
-          if entry.client.healthy?
+          if @dial_failure_backoff > Time::Span.zero
+            record_dial_failure(key)
+            evict_broken_once(key, entry, released)
+          elsif entry.client.healthy?
             release_once(key, entry, released)
           else
             evict_broken_once(key, entry, released)
@@ -1837,7 +1843,10 @@ module Querious
         begin
           entry.client.do_get(ticket, pool, headers: headers, on_close: return_cb)
         rescue ex : IO::TimeoutError
-          if entry.client.healthy?
+          if @dial_failure_backoff > Time::Span.zero
+            record_dial_failure(key)
+            evict_broken_once(key, entry, released)
+          elsif entry.client.healthy?
             release_once(key, entry, released)
           else
             evict_broken_once(key, entry, released)
@@ -2021,8 +2030,41 @@ module Querious
         end
       end
 
+      private def record_dial_failure(key : String) : Nil
+        return unless @dial_failure_backoff > Time::Span.zero
+        @mutex.synchronize do
+          @failed_dial_until[key] = Time.instant + @dial_failure_backoff
+        end
+      end
+
+      private def check_dial_backoff!(key : String) : Nil
+        return unless @dial_failure_backoff > Time::Span.zero
+        blocked = @mutex.synchronize do
+          if until_t = @failed_dial_until[key]?
+            if Time.instant < until_t
+              true
+            else
+              @failed_dial_until.delete(key)
+              false
+            end
+          else
+            false
+          end
+        end
+        raise IO::Error.new("Flight endpoint #{key} in dial-failure backoff") if blocked
+      end
+
       private def dial_and_register_locked_dial(host : String, port : Int32, key : String) : PooledConnection
-        client = connect_new(host, port)
+        check_dial_backoff!(key)
+        client = begin
+          connect_new(host, port)
+        rescue ex
+          record_dial_failure(key)
+          raise ex
+        end
+        if @dial_failure_backoff > Time::Span.zero
+          @mutex.synchronize { @failed_dial_until.delete(key) }
+        end
         entry = PooledConnection.new(client, initial_streams: 1, last_used: Time.instant)
         should_close = false
         fallback : PooledConnection? = nil
