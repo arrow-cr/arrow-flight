@@ -1314,6 +1314,16 @@ module Querious
         msgs.map { |b| ActionResult.from_proto(b) }
       end
 
+      # Executes `DoGet` and returns the raw decoded `FlightData` messages
+      # (useful for protocols that carry custom `app_metadata` frames).
+      def do_get_raw(
+        ticket : Ticket,
+        headers : Hash(String, String)? = nil,
+      ) : Array(FlightData)
+        msgs = unary_or_server_stream(PATH_DO_GET, [ticket.to_proto], headers)
+        msgs.map { |b| FlightData.from_proto(b) }
+      end
+
       # Executes `DoGet` and returns a true incremental streaming `RecordBatchStream`
       # decoding batches on-the-fly from a bounded `Channel` into `pool`.
       def do_get(
