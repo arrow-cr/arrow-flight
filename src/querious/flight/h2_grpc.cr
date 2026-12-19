@@ -101,19 +101,264 @@ module Querious
         fun get_frame_content_size = ZSTD_getFrameContentSize(src : Void*, src_size : LibC::SizeT) : UInt64
       end
 
+      # Minimal zlib reset binding (zlib is already linked via `compress/gzip`).
+      @[Link("z")]
+      lib LibZReset
+        fun inflate_reset = inflateReset(stream : LibZ::ZStream*) : LibZ::Error
+      end
+
+      # Off-GC `LibC.malloc`-backed growable byte buffer (`IO`) for zero-GC-churn
+      # HTTP/2 framing, Arrow IPC serialization, and gRPC compression/decompression.
+      #
+      # Memory is invisible to Boehm GC (no mark-phase scanning, no heap pressure).
+      # Callers MUST NOT retain slices from `#to_slice` after returning the buffer
+      # to `BufferPool` or calling `#free`.
+      class NativeByteBuffer < IO
+        DEFAULT_INITIAL_CAPACITY = 16_384
+
+        @ptr : Pointer(UInt8)
+        @cap : Int32
+        @len : Int32
+        @freed : Bool = false
+
+        getter size : Int32
+        getter capacity : Int32
+
+        def initialize(initial_capacity : Int32 = DEFAULT_INITIAL_CAPACITY)
+          cap = Math.max(initial_capacity, 64)
+          raw = LibC.malloc(LibC::SizeT.new(cap))
+          raise Error.new("Failed to allocate #{cap}-byte native Flight buffer") if raw.null?
+          @ptr = raw.as(Pointer(UInt8))
+          @cap = cap
+          @len = 0
+          @size = 0
+          @capacity = cap
+        end
+
+        def finalize
+          free
+        end
+
+        def free : Nil
+          return if @freed
+          @freed = true
+          unless @ptr.null?
+            LibC.free(@ptr.as(Void*))
+            @ptr = Pointer(UInt8).null
+          end
+          @cap = 0
+          @len = 0
+          @size = 0
+          @capacity = 0
+        end
+
+        @[AlwaysInline]
+        def empty? : Bool
+          @len == 0
+        end
+
+        @[AlwaysInline]
+        def clear : Nil
+          @len = 0
+          @size = 0
+        end
+
+        @[AlwaysInline]
+        def to_slice : Bytes
+          @len == 0 ? Bytes.empty : Bytes.new(@ptr, @len)
+        end
+
+        def to_gc_bytes : Bytes
+          return Bytes.empty if @len == 0
+          result = Bytes.new(@len)
+          Intrinsics.memcpy(result.to_unsafe.as(Void*), @ptr.as(Void*), @len.to_u64, false)
+          result
+        end
+
+        def ensure_capacity(needed : Int32) : Nil
+          return if needed <= @cap
+          raise Error.new("NativeByteBuffer capacity overflow") if needed < 0
+          new_cap = @cap.to_i64
+          new_cap = 64_i64 if new_cap < 64_i64
+          while new_cap < needed.to_i64
+            new_cap <<= 1
+          end
+          new_cap = needed.to_i64 if new_cap > Int32::MAX.to_i64
+          raw = LibC.realloc(@ptr.as(Void*), LibC::SizeT.new(new_cap))
+          raise Error.new("Failed to grow native Flight buffer to #{new_cap} bytes") if raw.null?
+          @ptr = raw.as(Pointer(UInt8))
+          @cap = new_cap.to_i32
+          @capacity = @cap
+        end
+
+        @[AlwaysInline]
+        def writable_slice(min_bytes : Int32) : Bytes
+          needed = @len.to_i64 + min_bytes.to_i64
+          raise Error.new("NativeByteBuffer size overflow") if needed > Int32::MAX.to_i64
+          ensure_capacity(needed.to_i32)
+          Bytes.new(@ptr + @len, @cap - @len)
+        end
+
+        @[AlwaysInline]
+        def advance(n : Int32) : Nil
+          @len += n
+          @size = @len
+        end
+
+        def write(slice : Bytes) : Nil
+          n = slice.size
+          return if n == 0
+          needed = @len.to_i64 + n.to_i64
+          raise Error.new("NativeByteBuffer size overflow") if needed > Int32::MAX.to_i64
+          ensure_capacity(needed.to_i32)
+          Intrinsics.memcpy((@ptr + @len).as(Void*), slice.to_unsafe.as(Void*), n.to_u64, false)
+          @len += n
+          @size = @len
+        end
+
+        @[AlwaysInline]
+        def write_byte(byte : UInt8) : Nil
+          ensure_capacity(@len + 1) if @len >= @cap
+          @ptr[@len] = byte
+          @len += 1
+          @size = @len
+        end
+
+        @[AlwaysInline]
+        def pos : Int64
+          @len.to_i64
+        end
+
+        def read(slice : Bytes) : Int32
+          0
+        end
+      end
+
+      # Thread-safe and fiber-safe pool of off-GC `NativeByteBuffer` instances.
+      module BufferPool
+        extend self
+
+        MAX_POOLED         = 16
+        MAX_RETAINED_BYTES = 4 * 1024 * 1024 # 4 MiB
+        INITIAL_CAPACITY   = 16_384
+
+        @@mutex = Mutex.new
+        @@pool = Array(NativeByteBuffer).new(MAX_POOLED)
+
+        def checkout(min_capacity : Int32 = INITIAL_CAPACITY) : NativeByteBuffer
+          # Avoid popping and growing a warm pooled buffer for one-off oversized requests
+          if min_capacity > MAX_RETAINED_BYTES
+            return NativeByteBuffer.new(min_capacity)
+          end
+          buf = @@mutex.synchronize { @@pool.pop? }
+          if buf
+            buf.clear
+            buf.ensure_capacity(min_capacity) if min_capacity > buf.capacity
+            buf
+          else
+            NativeByteBuffer.new(Math.max(min_capacity, INITIAL_CAPACITY))
+          end
+        end
+
+        def checkin(buf : NativeByteBuffer) : Nil
+          if buf.capacity > MAX_RETAINED_BYTES
+            buf.free
+            return
+          end
+          buf.clear
+          discard = false
+          @@mutex.synchronize do
+            if @@pool.size < MAX_POOLED
+              @@pool << buf
+            else
+              discard = true
+            end
+          end
+          buf.free if discard
+        end
+
+        def with_buffer(min_capacity : Int32 = INITIAL_CAPACITY, & : NativeByteBuffer -> T) : T forall T
+          buf = checkout(min_capacity)
+          begin
+            yield buf
+          ensure
+            checkin(buf)
+          end
+        end
+
+        def pooled_count : Int32
+          @@mutex.synchronize { @@pool.size }
+        end
+
+        def clear : Nil
+          drained = @@mutex.synchronize do
+            list = @@pool.dup
+            @@pool.clear
+            list
+          end
+          drained.each(&.free)
+        end
+      end
+
+      # Exclusively owned message payload backed by a checked-out `NativeByteBuffer`.
+      # Safe to transfer across fibers/threads through channels/queues; call `#release`
+      # once processing completes to return the underlying buffer to `BufferPool`.
+      class PooledMessage
+        @buf : NativeByteBuffer?
+        @offset : Int32
+        @len : Int32
+
+        def self.empty : PooledMessage
+          new(nil, 0, 0)
+        end
+
+        def initialize(@buf : NativeByteBuffer?, @offset : Int32 = 0, @len : Int32 = 0)
+        end
+
+        @[AlwaysInline]
+        def bytes : Bytes
+          if b = @buf
+            @len == 0 ? Bytes.empty : b.to_slice[@offset, @len]
+          else
+            Bytes.empty
+          end
+        end
+
+        def to_gc_bytes : Bytes
+          s = bytes
+          return Bytes.empty if s.empty?
+          result = Bytes.new(s.size)
+          Intrinsics.memcpy(result.to_unsafe.as(Void*), s.to_unsafe.as(Void*), s.size.to_u64, false)
+          result
+        end
+
+        def release : Nil
+          if b = @buf
+            @buf = nil
+            @offset = 0
+            @len = 0
+            BufferPool.checkin(b)
+          end
+        end
+      end
+
       # Bounded Zstd compression/decompression helper preventing decompression bombs.
       module Zstd
         extend self
 
         CONTENTSIZE_UNKNOWN = UInt64::MAX
         CONTENTSIZE_ERROR   = UInt64::MAX - 1_u64
+        MAX_POOLED_DSTREAMS = 16
 
-        def compress(src : Bytes, level : Int32 = 3) : Bytes
+        @@dstream_mutex = Mutex.new
+        @@dstreams = Array(Void*).new(MAX_POOLED_DSTREAMS)
+
+        def compress_into(src : Bytes, buf : NativeByteBuffer, level : Int32 = 3) : Nil
           bound = LibZstd.compress_bound(src.size.to_u64).to_i32
-          dst = Bytes.new(bound)
+          dst = buf.writable_slice(bound)
           res = LibZstd.compress(
             dst.to_unsafe.as(Void*),
-            dst.size.to_u64,
+            bound.to_u64,
             src.to_unsafe.as(Void*),
             src.size.to_u64,
             level
@@ -122,32 +367,48 @@ module Querious
             msg = String.new(LibZstd.get_error_name(res))
             raise Error.new("Zstd compression failed: #{msg}")
           end
-          dst[0, res.to_i32]
+          buf.advance(res.to_i32)
         end
 
-        def decompress(src : Bytes, max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES) : Bytes
-          return Bytes.empty if src.empty?
+        def with_compressed(src : Bytes, level : Int32 = 3, & : Bytes -> T) : T forall T
+          bound = LibZstd.compress_bound(src.size.to_u64).to_i32
+          BufferPool.with_buffer(bound) do |buf|
+            compress_into(src, buf, level)
+            yield buf.to_slice
+          end
+        end
+
+        def compress(src : Bytes, level : Int32 = 3) : Bytes
+          with_compressed(src, level) do |s|
+            copy_gc(s)
+          end
+        end
+
+        def decompress_into(
+          src : Bytes,
+          buf : NativeByteBuffer,
+          max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES,
+        ) : Nil
+          return if src.empty?
 
           # Fast-reject frames whose declared content size already exceeds limit.
           declared = LibZstd.get_frame_content_size(src.to_unsafe.as(Void*), src.size.to_u64)
           if declared == CONTENTSIZE_ERROR
             raise Error.new("Invalid zstd compressed frame header")
-          elsif declared != CONTENTSIZE_UNKNOWN && declared > max_decompressed_bytes.to_u64
-            raise Error.new(
-              "Decompressed zstd gRPC payload size #{declared} exceeds max_decompressed_bytes #{max_decompressed_bytes}"
-            )
+          elsif declared != CONTENTSIZE_UNKNOWN
+            if declared > max_decompressed_bytes.to_u64
+              raise Error.new(
+                "Decompressed zstd gRPC payload size #{declared} exceeds max_decompressed_bytes #{max_decompressed_bytes}"
+              )
+            end
+            if declared <= 4_194_304_u64 && declared > 0_u64
+              buf.ensure_capacity(buf.size + declared.to_i32)
+            end
           end
 
-          dstream = LibZstd.create_dstream
-          raise Error.new("Failed to create ZSTD_DStream") if dstream.null?
+          dstream = checkout_dstream
+          reusable = false
           begin
-            init_rc = LibZstd.init_dstream(dstream)
-            if LibZstd.is_error(init_rc) != 0
-              raise Error.new("Zstd init failed: #{String.new(LibZstd.get_error_name(init_rc))}")
-            end
-
-            out_io = IO::Memory.new
-            chunk = Bytes.new(16_384)
             in_buf = LibZstd::InBuffer.new(
               src: src.to_unsafe.as(Void*),
               size: LibC::SizeT.new(src.size),
@@ -157,9 +418,15 @@ module Querious
             last_ret = LibC::SizeT.new(1)
 
             while in_buf.pos < in_buf.size
+              out_slice = buf.writable_slice(16_384)
+              chunk_cap = out_slice.size
+              rem = max_decompressed_bytes.to_i64 - total + 1_i64
+              if rem < chunk_cap.to_i64
+                chunk_cap = Math.max(1, rem.to_i32)
+              end
               out_buf = LibZstd::OutBuffer.new(
-                dst: chunk.to_unsafe.as(Void*),
-                size: LibC::SizeT.new(chunk.size),
+                dst: out_slice.to_unsafe.as(Void*),
+                size: LibC::SizeT.new(chunk_cap),
                 pos: LibC::SizeT.new(0),
               )
               ret = LibZstd.decompress_stream(dstream, pointerof(out_buf).as(Void*), pointerof(in_buf).as(Void*))
@@ -175,15 +442,21 @@ module Querious
                     "Decompressed zstd gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
                   )
                 end
-                out_io.write(chunk[0, produced.to_i32])
+                buf.advance(produced.to_i32)
               end
             end
 
             # Drain any buffered output remaining inside the decoder state
             while last_ret > 0
+              out_slice = buf.writable_slice(16_384)
+              chunk_cap = out_slice.size
+              rem = max_decompressed_bytes.to_i64 - total + 1_i64
+              if rem < chunk_cap.to_i64
+                chunk_cap = Math.max(1, rem.to_i32)
+              end
               out_buf = LibZstd::OutBuffer.new(
-                dst: chunk.to_unsafe.as(Void*),
-                size: LibC::SizeT.new(chunk.size),
+                dst: out_slice.to_unsafe.as(Void*),
+                size: LibC::SizeT.new(chunk_cap),
                 pos: LibC::SizeT.new(0),
               )
               ret = LibZstd.decompress_stream(dstream, pointerof(out_buf).as(Void*), pointerof(in_buf).as(Void*))
@@ -198,7 +471,7 @@ module Querious
                     "Decompressed zstd gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
                   )
                 end
-                out_io.write(chunk[0, produced.to_i32])
+                buf.advance(produced.to_i32)
               else
                 break if ret == last_ret
               end
@@ -206,42 +479,289 @@ module Querious
             end
 
             raise Error.new("Truncated zstd frame in gRPC message") if last_ret != 0
-
-            out_io.to_slice
+            reusable = true
           ensure
-            LibZstd.free_dstream(dstream)
+            checkin_dstream(dstream, reusable)
           end
+        end
+
+        def with_decompressed(
+          src : Bytes,
+          max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES,
+          & : Bytes -> T
+        ) : T forall T
+          return yield Bytes.empty if src.empty?
+          BufferPool.with_buffer do |buf|
+            decompress_into(src, buf, max_decompressed_bytes)
+            yield buf.to_slice
+          end
+        end
+
+        def decompress(src : Bytes, max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES) : Bytes
+          return Bytes.empty if src.empty?
+          with_decompressed(src, max_decompressed_bytes) { |s| copy_gc(s) }
+        end
+
+        private def checkout_dstream : Void*
+          dstream = @@dstream_mutex.synchronize { @@dstreams.pop? }
+          unless dstream
+            dstream = LibZstd.create_dstream
+            raise Error.new("Failed to create ZSTD_DStream") if dstream.null?
+          end
+          init_rc = LibZstd.init_dstream(dstream)
+          if LibZstd.is_error(init_rc) != 0
+            LibZstd.free_dstream(dstream)
+            raise Error.new("Zstd init failed: #{String.new(LibZstd.get_error_name(init_rc))}")
+          end
+          dstream
+        end
+
+        private def checkin_dstream(dstream : Void*, reusable : Bool) : Nil
+          if reusable
+            pooled = @@dstream_mutex.synchronize do
+              if @@dstreams.size < MAX_POOLED_DSTREAMS
+                @@dstreams << dstream
+                true
+              else
+                false
+              end
+            end
+            return if pooled
+          end
+          LibZstd.free_dstream(dstream)
+        end
+
+        @[AlwaysInline]
+        private def copy_gc(slice : Bytes) : Bytes
+          return Bytes.empty if slice.empty?
+          result = Bytes.new(slice.size)
+          Intrinsics.memcpy(result.to_unsafe.as(Void*), slice.to_unsafe.as(Void*), slice.size.to_u64, false)
+          result
         end
       end
 
       # Bounded Gzip compression/decompression helper preventing zip bombs.
+      # Uses pooled off-GC `LibZ::ZStream` contexts and `NativeByteBuffer`s to avoid
+      # Crystal stdlib's per-call `GC.malloc` inside zlib.
       module Gzip
         extend self
 
+        MAX_POOLED_STREAMS = 16
+
+        @@inflate_mutex = Mutex.new
+        @@inflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_STREAMS)
+        @@deflate_mutex = Mutex.new
+        @@deflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_STREAMS)
+
+        def compress_into(src : Bytes, buf : NativeByteBuffer) : Nil
+          stream = checkout_deflate
+          reusable = false
+          begin
+            stream.value.next_in = src.empty? ? Pointer(UInt8).null : src.to_unsafe
+            stream.value.avail_in = src.size.to_u32
+
+            loop do
+              out_slice = buf.writable_slice(16_384)
+              chunk_cap = out_slice.size
+              stream.value.next_out = out_slice.to_unsafe
+              stream.value.avail_out = chunk_cap.to_u32
+
+              ret = LibZ.deflate(stream, LibZ::Flush::FINISH)
+              produced = chunk_cap - stream.value.avail_out.to_i32
+              buf.advance(produced) if produced > 0
+
+              case ret
+              when LibZ::Error::STREAM_END
+                reusable = true
+                break
+              when LibZ::Error::OK, LibZ::Error::BUF_ERROR
+                # Needs more output space
+              else
+                raise Error.new("Gzip compression failed: #{ret}")
+              end
+            end
+          ensure
+            checkin_deflate(stream, reusable)
+          end
+        end
+
+        def with_compressed(src : Bytes, & : Bytes -> T) : T forall T
+          BufferPool.with_buffer(Math.max(1024, src.size // 2 + 64)) do |buf|
+            compress_into(src, buf)
+            yield buf.to_slice
+          end
+        end
+
         def compress(src : Bytes) : Bytes
-          io = IO::Memory.new
-          Compress::Gzip::Writer.open(io) { |gz| gz.write(src) }
-          io.to_slice
+          with_compressed(src) { |s| copy_gc(s) }
+        end
+
+        def decompress_into(
+          src : Bytes,
+          buf : NativeByteBuffer,
+          max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES,
+        ) : Nil
+          return if src.empty?
+          stream = checkout_inflate
+          reusable = false
+          begin
+            stream.value.next_in = src.to_unsafe
+            stream.value.avail_in = src.size.to_u32
+            total = 0_i64
+
+            loop do
+              out_slice = buf.writable_slice(16_384)
+              chunk_cap = out_slice.size
+              rem = max_decompressed_bytes.to_i64 - total + 1_i64
+              if rem < chunk_cap.to_i64
+                chunk_cap = Math.max(1, rem.to_i32)
+              end
+              stream.value.next_out = out_slice.to_unsafe
+              stream.value.avail_out = chunk_cap.to_u32
+
+              ret = LibZ.inflate(stream, LibZ::Flush::NO_FLUSH)
+              produced = chunk_cap - stream.value.avail_out.to_i32
+              if produced > 0
+                total += produced.to_i64
+                if total > max_decompressed_bytes.to_i64
+                  raise Error.new(
+                    "Decompressed gzip gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
+                  )
+                end
+                buf.advance(produced)
+              end
+
+              case ret
+              when LibZ::Error::STREAM_END
+                if stream.value.avail_in > 0_u32
+                  reset_ret = LibZReset.inflate_reset(stream)
+                  raise Error.new("Invalid gzip gRPC payload: #{reset_ret}") unless reset_ret.ok?
+                else
+                  reusable = true
+                  break
+                end
+              when LibZ::Error::OK
+                if stream.value.avail_in == 0_u32 && produced == 0
+                  raise Error.new("Invalid gzip gRPC payload: truncated gzip stream")
+                end
+              when LibZ::Error::BUF_ERROR
+                if stream.value.avail_out != 0_u32
+                  raise Error.new("Invalid gzip gRPC payload: truncated gzip stream")
+                end
+              else
+                msg = stream.value.msg.null? ? ret.to_s : String.new(stream.value.msg)
+                raise Error.new("Invalid gzip gRPC payload: #{msg}")
+              end
+            end
+          ensure
+            checkin_inflate(stream, reusable)
+          end
+        end
+
+        def with_decompressed(
+          src : Bytes,
+          max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES,
+          & : Bytes -> T
+        ) : T forall T
+          return yield Bytes.empty if src.empty?
+          BufferPool.with_buffer do |buf|
+            decompress_into(src, buf, max_decompressed_bytes)
+            yield buf.to_slice
+          end
         end
 
         def decompress(src : Bytes, max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES) : Bytes
-          out_io = IO::Memory.new
-          buf = Bytes.new(16_384)
-          total = 0_i64
-          Compress::Gzip::Reader.open(IO::Memory.new(src, writable: false)) do |gz|
-            loop do
-              n = gz.read(buf)
-              break if n == 0
-              total += n.to_i64
-              if total > max_decompressed_bytes.to_i64
-                raise Error.new(
-                  "Decompressed gzip gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
-                )
-              end
-              out_io.write(buf[0, n])
-            end
+          return Bytes.empty if src.empty?
+          with_decompressed(src, max_decompressed_bytes) { |s| copy_gc(s) }
+        end
+
+        private def checkout_inflate : Pointer(LibZ::ZStream)
+          ptr = @@inflate_mutex.synchronize { @@inflates.pop? }
+          if ptr
+            ret = LibZReset.inflate_reset(ptr)
+            return ptr if ret.ok?
+            LibZ.inflateEnd(ptr)
+            LibC.free(ptr.as(Void*))
           end
-          out_io.to_slice
+          raw = LibC.malloc(LibC::SizeT.new(sizeof(LibZ::ZStream)))
+          raise Error.new("Failed to allocate zlib inflate stream") if raw.null?
+          Intrinsics.memset(raw, 0_u8, sizeof(LibZ::ZStream).to_u64, false)
+          stream = raw.as(Pointer(LibZ::ZStream))
+          ret = LibZ.inflateInit2(stream, LibZ::MAX_BITS + 16, LibZ.zlibVersion, sizeof(LibZ::ZStream))
+          unless ret.ok?
+            LibC.free(stream.as(Void*))
+            raise Error.new("zlib inflateInit2 failed: #{ret}")
+          end
+          stream
+        end
+
+        private def checkin_inflate(stream : Pointer(LibZ::ZStream), reusable : Bool) : Nil
+          if reusable
+            pooled = @@inflate_mutex.synchronize do
+              if @@inflates.size < MAX_POOLED_STREAMS
+                @@inflates << stream
+                true
+              else
+                false
+              end
+            end
+            return if pooled
+          end
+          LibZ.inflateEnd(stream)
+          LibC.free(stream.as(Void*))
+        end
+
+        private def checkout_deflate : Pointer(LibZ::ZStream)
+          ptr = @@deflate_mutex.synchronize { @@deflates.pop? }
+          if ptr
+            ret = LibZ.deflateReset(ptr)
+            return ptr if ret.ok?
+            LibZ.deflateEnd(ptr)
+            LibC.free(ptr.as(Void*))
+          end
+          raw = LibC.malloc(LibC::SizeT.new(sizeof(LibZ::ZStream)))
+          raise Error.new("Failed to allocate zlib deflate stream") if raw.null?
+          Intrinsics.memset(raw, 0_u8, sizeof(LibZ::ZStream).to_u64, false)
+          stream = raw.as(Pointer(LibZ::ZStream))
+          ret = LibZ.deflateInit2(
+            stream,
+            -1,
+            LibZ::Z_DEFLATED,
+            LibZ::MAX_BITS + 16,
+            LibZ::DEF_MEM_LEVEL,
+            0,
+            LibZ.zlibVersion,
+            sizeof(LibZ::ZStream),
+          )
+          unless ret.ok?
+            LibC.free(stream.as(Void*))
+            raise Error.new("zlib deflateInit2 failed: #{ret}")
+          end
+          stream
+        end
+
+        private def checkin_deflate(stream : Pointer(LibZ::ZStream), reusable : Bool) : Nil
+          if reusable
+            pooled = @@deflate_mutex.synchronize do
+              if @@deflates.size < MAX_POOLED_STREAMS
+                @@deflates << stream
+                true
+              else
+                false
+              end
+            end
+            return if pooled
+          end
+          LibZ.deflateEnd(stream)
+          LibC.free(stream.as(Void*))
+        end
+
+        @[AlwaysInline]
+        private def copy_gc(slice : Bytes) : Bytes
+          return Bytes.empty if slice.empty?
+          result = Bytes.new(slice.size)
+          Intrinsics.memcpy(result.to_unsafe.as(Void*), slice.to_unsafe.as(Void*), slice.size.to_u64, false)
+          result
         end
       end
 
@@ -528,7 +1048,21 @@ module Querious
           def decode(bytes : Bytes) : String
             return "" if bytes.empty?
 
-            out = IO::Memory.new(bytes.size * 2)
+            # Shortest HPACK Huffman code is 5 bits -> max 1.6x expansion (256 -> 409 <= 512 bytes).
+            if bytes.size <= 256
+              stack_buf = uninitialized UInt8[512]
+              len = decode_into_ptr(bytes, stack_buf.to_unsafe)
+              return String.new(stack_buf.to_unsafe, len)
+            end
+
+            BufferPool.with_buffer(bytes.size * 2) do |buf|
+              decode_into_buf(bytes, buf)
+              String.new(buf.to_slice)
+            end
+          end
+
+          private def decode_into_ptr(bytes : Bytes, dst : Pointer(UInt8)) : Int32
+            out_pos = 0
             idx = 0
             pending_bits = 0
             all_ones = true
@@ -545,7 +1079,8 @@ module Querious
 
                 next_node = TRIE[next_idx]
                 if next_node.sym >= 0_i16
-                  out.write_byte(next_node.sym.to_u8)
+                  dst[out_pos] = next_node.sym.to_u8
+                  out_pos += 1
                   idx = 0
                   pending_bits = 0
                   all_ones = true
@@ -561,34 +1096,99 @@ module Querious
               end
             end
 
-            out.to_s
+            out_pos
+          end
+
+          private def decode_into_buf(bytes : Bytes, buf : NativeByteBuffer) : Nil
+            idx = 0
+            pending_bits = 0
+            all_ones = true
+
+            bytes.each do |byte|
+              7.downto(0) do |shift|
+                bit = (byte >> shift) & 1_u8
+                all_ones = false if bit == 0_u8
+                pending_bits += 1
+
+                node = TRIE[idx]
+                next_idx = bit == 0_u8 ? node.left : node.right
+                raise Error.new("Invalid HPACK Huffman code") if next_idx < 0
+
+                next_node = TRIE[next_idx]
+                if next_node.sym >= 0_i16
+                  buf.write_byte(next_node.sym.to_u8)
+                  idx = 0
+                  pending_bits = 0
+                  all_ones = true
+                else
+                  idx = next_idx
+                end
+              end
+            end
+
+            if pending_bits > 0
+              if pending_bits > 7 || !all_ones
+                raise Error.new("Invalid HPACK Huffman EOS padding")
+              end
+            end
           end
 
           def encode(str : String) : Bytes
             bytes = str.to_slice
             return Bytes.empty if bytes.empty?
 
-            out = IO::Memory.new(bytes.size)
-            acc = 0_u64
-            nbits = 0
+            # Longest HPACK Huffman code is 30 bits (<= 4 bytes/input byte -> 128 * 4 = 512).
+            if bytes.size <= 128
+              stack_buf = uninitialized UInt8[512]
+              out_pos = 0
+              acc = 0_u64
+              nbits = 0
 
-            bytes.each do |b|
-              code = CODES[b].to_u64
-              len = BIT_LENGTHS[b].to_i32
-              acc = (acc << len) | code
-              nbits += len
-              while nbits >= 8
-                nbits -= 8
-                out.write_byte(((acc >> nbits) & 0xFF_u64).to_u8)
+              bytes.each do |b|
+                code = CODES[b].to_u64
+                len = BIT_LENGTHS[b].to_i32
+                acc = (acc << len) | code
+                nbits += len
+                while nbits >= 8
+                  nbits -= 8
+                  stack_buf[out_pos] = ((acc >> nbits) & 0xFF_u64).to_u8
+                  out_pos += 1
+                end
               end
+
+              if nbits > 0
+                pad = 8 - nbits
+                stack_buf[out_pos] = (((acc << pad) | ((1_u64 << pad) - 1_u64)) & 0xFF_u64).to_u8
+                out_pos += 1
+              end
+
+              result = Bytes.new(out_pos)
+              Intrinsics.memcpy(result.to_unsafe.as(Void*), stack_buf.to_unsafe.as(Void*), out_pos.to_u64, false)
+              return result
             end
 
-            if nbits > 0
-              pad = 8 - nbits
-              out.write_byte((((acc << pad) | ((1_u64 << pad) - 1_u64)) & 0xFF_u64).to_u8)
-            end
+            BufferPool.with_buffer(bytes.size) do |buf|
+              acc = 0_u64
+              nbits = 0
 
-            out.to_slice
+              bytes.each do |b|
+                code = CODES[b].to_u64
+                len = BIT_LENGTHS[b].to_i32
+                acc = (acc << len) | code
+                nbits += len
+                while nbits >= 8
+                  nbits -= 8
+                  buf.write_byte(((acc >> nbits) & 0xFF_u64).to_u8)
+                end
+              end
+
+              if nbits > 0
+                pad = 8 - nbits
+                buf.write_byte((((acc << pad) | ((1_u64 << pad) - 1_u64)) & 0xFF_u64).to_u8)
+              end
+
+              buf.to_gc_bytes
+            end
           end
         end
 
@@ -687,8 +1287,7 @@ module Querious
           end
         end
 
-        def encode_headers(headers : Array({String, String})) : Bytes
-          io = IO::Memory.new(128)
+        def encode_headers_into(headers : Array({String, String}), io : IO) : Nil
           headers.each do |name, value|
             # Use RFC 7541 Appendix A Static Table indexed representations for hot gRPC headers
             if name == ":method" && value == "POST"
@@ -715,7 +1314,20 @@ module Querious
               write_hpack_string(io, value)
             end
           end
-          io.to_slice
+        end
+
+        def with_encoded_headers(headers : Array({String, String}), & : Bytes -> T) : T forall T
+          BufferPool.with_buffer(256) do |buf|
+            encode_headers_into(headers, buf)
+            yield buf.to_slice
+          end
+        end
+
+        def encode_headers(headers : Array({String, String})) : Bytes
+          BufferPool.with_buffer(256) do |buf|
+            encode_headers_into(headers, buf)
+            buf.to_gc_bytes
+          end
         end
 
         def decode_headers(bytes : Bytes) : Hash(String, String)
@@ -799,9 +1411,17 @@ module Querious
           huffman = (first & 0x80_u8) != 0_u8
           len = read_int(io, first, 7)
           return "" if len == 0
-          buf = Bytes.new(len)
-          io.read_fully(buf)
-          huffman ? Huffman.decode(buf) : String.new(buf)
+          if len <= 512
+            stack_buf = uninitialized UInt8[512]
+            slice = stack_buf.to_slice[0, len]
+            io.read_fully(slice)
+            return huffman ? Huffman.decode(slice) : String.new(slice)
+          end
+          BufferPool.with_buffer(len) do |buf|
+            slice = buf.writable_slice(len)[0, len]
+            io.read_fully(slice)
+            huffman ? Huffman.decode(slice) : String.new(slice)
+          end
         end
 
         def read_int(io : IO, first : UInt8, prefix_bits : Int32) : Int32
@@ -1001,6 +1621,38 @@ module Querious
         Frame.new(type, flags, sid, payload)
       end
 
+      # Zero-GC-allocation frame reader backed by a growable off-GC `NativeByteBuffer`.
+      # The returned `Frame.payload` aliases `scratch` and is valid only until the
+      # next read into `scratch` or checkin/free of `scratch`.
+      def self.read_frame_into(
+        io : IO,
+        scratch : NativeByteBuffer,
+        max_frame_size : Int32 = MAX_MAX_FRAME_SIZE.to_i32,
+      ) : Frame?
+        hdr = uninitialized UInt8[9]
+        n = io.read(hdr.to_slice)
+        return nil if n == 0
+        io.read_fully(hdr.to_slice[n..]) if n < 9
+
+        len = (hdr[0].to_i32 << 16) | (hdr[1].to_i32 << 8) | hdr[2].to_i32
+        if len > max_frame_size
+          raise FrameSizeError.new("HTTP/2 frame length #{len} exceeds SETTINGS_MAX_FRAME_SIZE (#{max_frame_size})")
+        end
+        type = hdr[3]
+        flags = hdr[4]
+        sid = ((hdr[5].to_u32 & 0x7F_u32) << 24) | (hdr[6].to_u32 << 16) | (hdr[7].to_u32 << 8) | hdr[8].to_u32
+
+        if len == 0
+          return Frame.new(type, flags, sid, Bytes.empty)
+        end
+
+        scratch.clear
+        dst = scratch.writable_slice(len)[0, len]
+        io.read_fully(dst)
+        scratch.advance(len)
+        Frame.new(type, flags, sid, dst)
+      end
+
       def self.write_settings(
         io : IO,
         initial_window : UInt32 = DEFAULT_LOCAL_WINDOW,
@@ -1008,21 +1660,26 @@ module Querious
         max_concurrent_streams : UInt32? = DEFAULT_MAX_CONCURRENT_STREAMS,
         max_frame_size : UInt32? = nil,
       ) : Nil
-        buf = IO::Memory.new(24)
-        buf.write_bytes(SETTINGS_HEADER_TABLE_SIZE, IO::ByteFormat::BigEndian)
-        buf.write_bytes(header_table_size, IO::ByteFormat::BigEndian)
+        buf = uninitialized UInt8[24]
+        pos = 0
+        IO::ByteFormat::BigEndian.encode(SETTINGS_HEADER_TABLE_SIZE, buf.to_slice[pos, 2])
+        IO::ByteFormat::BigEndian.encode(header_table_size, buf.to_slice[pos + 2, 4])
+        pos += 6
         if mcs = max_concurrent_streams
-          buf.write_bytes(SETTINGS_MAX_CONCURRENT_STREAMS, IO::ByteFormat::BigEndian)
-          buf.write_bytes(mcs, IO::ByteFormat::BigEndian)
+          IO::ByteFormat::BigEndian.encode(SETTINGS_MAX_CONCURRENT_STREAMS, buf.to_slice[pos, 2])
+          IO::ByteFormat::BigEndian.encode(mcs, buf.to_slice[pos + 2, 4])
+          pos += 6
         end
-        buf.write_bytes(SETTINGS_INITIAL_WINDOW, IO::ByteFormat::BigEndian)
-        buf.write_bytes(initial_window, IO::ByteFormat::BigEndian)
+        IO::ByteFormat::BigEndian.encode(SETTINGS_INITIAL_WINDOW, buf.to_slice[pos, 2])
+        IO::ByteFormat::BigEndian.encode(initial_window, buf.to_slice[pos + 2, 4])
+        pos += 6
         if mfs = max_frame_size
           clamped = mfs.clamp(MIN_MAX_FRAME_SIZE, MAX_MAX_FRAME_SIZE)
-          buf.write_bytes(SETTINGS_MAX_FRAME_SIZE, IO::ByteFormat::BigEndian)
-          buf.write_bytes(clamped, IO::ByteFormat::BigEndian)
+          IO::ByteFormat::BigEndian.encode(SETTINGS_MAX_FRAME_SIZE, buf.to_slice[pos, 2])
+          IO::ByteFormat::BigEndian.encode(clamped, buf.to_slice[pos + 2, 4])
+          pos += 6
         end
-        write_frame(io, FRAME_SETTINGS, 0_u8, 0_u32, buf.to_slice)
+        write_frame(io, FRAME_SETTINGS, 0_u8, 0_u32, buf.to_slice[0, pos])
       end
 
       def self.write_settings_ack(io : IO) : Nil
@@ -1056,11 +1713,11 @@ module Querious
         error_code : UInt32 = ERR_NO_ERROR,
         debug : Bytes = Bytes.empty,
       ) : Nil
-        buf = IO::Memory.new(8 + debug.size)
-        buf.write_bytes(last_stream_id & 0x7FFF_FFFF_u32, IO::ByteFormat::BigEndian)
-        buf.write_bytes(error_code, IO::ByteFormat::BigEndian)
-        buf.write(debug) unless debug.empty?
-        write_frame(io, FRAME_GOAWAY, 0_u8, 0_u32, buf.to_slice)
+        hdr = uninitialized UInt8[8]
+        IO::ByteFormat::BigEndian.encode(last_stream_id & 0x7FFF_FFFF_u32, hdr.to_slice[0, 4])
+        IO::ByteFormat::BigEndian.encode(error_code, hdr.to_slice[4, 4])
+        write_frame_two_parts_unflushed(io, FRAME_GOAWAY, 0_u8, 0_u32, hdr.to_slice, debug)
+        io.flush
       end
 
       # Encodes a Protobuf payload into a 5-byte gRPC length-prefixed frame,
@@ -1309,29 +1966,30 @@ module Querious
           end_stream : Bool = false,
           compression : String? = nil,
         ) : Nil
-          compressed_flag, body = prepare_grpc_body(proto_bytes, compression)
-          total_len = 5 + body.size
-          max_sz = peer_max_frame_size
+          with_prepared_grpc_body(proto_bytes, compression) do |compressed_flag, body|
+            total_len = 5 + body.size
+            max_sz = peer_max_frame_size
 
-          if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
-            grpc_hdr = uninitialized UInt8[5]
-            grpc_hdr[0] = compressed_flag
-            IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
-            data_flags = end_stream ? FLAG_END_STREAM : 0_u8
+            if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
+              grpc_hdr = uninitialized UInt8[5]
+              grpc_hdr[0] = compressed_flag
+              IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+              data_flags = end_stream ? FLAG_END_STREAM : 0_u8
+              @write_mutex.synchronize do
+                write_headers_locked(stream_id, header_block, false, max_sz)
+                H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, data_flags, stream_id, grpc_hdr.to_slice, body)
+                @io.flush
+              end
+              next
+            end
+
+            # Fallback when payload exceeds peer_max_frame_size or available flow-control window
             @write_mutex.synchronize do
               write_headers_locked(stream_id, header_block, false, max_sz)
-              H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, data_flags, stream_id, grpc_hdr.to_slice, body)
               @io.flush
             end
-            return
+            write_grpc_body(stream_id, compressed_flag, body, end_stream: end_stream)
           end
-
-          # Fallback when payload exceeds peer_max_frame_size or available flow-control window
-          @write_mutex.synchronize do
-            write_headers_locked(stream_id, header_block, false, max_sz)
-            @io.flush
-          end
-          write_grpc_body(stream_id, compressed_flag, body, end_stream: end_stream)
         end
 
         # Writes response HEADERS + single gRPC message + trailer HEADERS(END_STREAM)
@@ -1343,29 +2001,30 @@ module Querious
           trailers : Bytes,
           compression : String? = nil,
         ) : Nil
-          compressed_flag, body = prepare_grpc_body(proto_bytes, compression)
-          total_len = 5 + body.size
-          max_sz = peer_max_frame_size
+          with_prepared_grpc_body(proto_bytes, compression) do |compressed_flag, body|
+            total_len = 5 + body.size
+            max_sz = peer_max_frame_size
 
-          if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
-            grpc_hdr = uninitialized UInt8[5]
-            grpc_hdr[0] = compressed_flag
-            IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+            if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
+              grpc_hdr = uninitialized UInt8[5]
+              grpc_hdr[0] = compressed_flag
+              IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+              @write_mutex.synchronize do
+                write_headers_locked(stream_id, resp_headers, false, max_sz)
+                H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, 0_u8, stream_id, grpc_hdr.to_slice, body)
+                write_headers_locked(stream_id, trailers, true, max_sz)
+                @io.flush
+              end
+              next
+            end
+
             @write_mutex.synchronize do
               write_headers_locked(stream_id, resp_headers, false, max_sz)
-              H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, 0_u8, stream_id, grpc_hdr.to_slice, body)
-              write_headers_locked(stream_id, trailers, true, max_sz)
               @io.flush
             end
-            return
+            write_grpc_body(stream_id, compressed_flag, body, end_stream: false)
+            write_headers(stream_id, trailers, end_stream: true)
           end
-
-          @write_mutex.synchronize do
-            write_headers_locked(stream_id, resp_headers, false, max_sz)
-            @io.flush
-          end
-          write_grpc_body(stream_id, compressed_flag, body, end_stream: false)
-          write_headers(stream_id, trailers, end_stream: true)
         end
 
         # Writes response HEADERS + multiple gRPC messages + trailer HEADERS(END_STREAM)
@@ -1378,41 +2037,198 @@ module Querious
           compression : String? = nil,
         ) : Nil
           max_sz = peer_max_frame_size
-          prepared = Array({UInt8, Bytes}).new(proto_messages.size) do |i|
-            prepare_grpc_body(proto_messages[i], compression)
-          end
-          total_data = 0
-          all_fit_frame = true
-          prepared.each do |_, body|
-            fl = 5 + body.size
-            all_fit_frame = false if fl > max_sz
-            total_data += fl
-          end
+          owned_bufs : Array(NativeByteBuffer)? = nil
+          begin
+            prepared = Array({UInt8, Bytes}).new(proto_messages.size) do |i|
+              cflag, body, owned = prepare_grpc_body_pooled(proto_messages[i], compression)
+              if owned
+                list = owned_bufs ||= Array(NativeByteBuffer).new(proto_messages.size)
+                list << owned
+              end
+              {cflag, body}
+            end
+            total_data = 0
+            all_fit_frame = true
+            prepared.each do |_, body|
+              fl = 5 + body.size
+              all_fit_frame = false if fl > max_sz
+              total_data += fl
+            end
 
-          if all_fit_frame && (total_data == 0 || try_reserve_send_window_exact(stream_id, total_data))
-            grpc_hdr = uninitialized UInt8[5]
+            if all_fit_frame && (total_data == 0 || try_reserve_send_window_exact(stream_id, total_data))
+              grpc_hdr = uninitialized UInt8[5]
+              @write_mutex.synchronize do
+                write_headers_locked(stream_id, resp_headers, false, max_sz)
+                prepared.each do |cflag, body|
+                  grpc_hdr[0] = cflag
+                  IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+                  H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, 0_u8, stream_id, grpc_hdr.to_slice, body)
+                end
+                write_headers_locked(stream_id, trailers, true, max_sz)
+                @io.flush
+              end
+              return
+            end
+
+            # Fallback: stream individually with full flow control
             @write_mutex.synchronize do
               write_headers_locked(stream_id, resp_headers, false, max_sz)
-              prepared.each do |cflag, body|
-                grpc_hdr[0] = cflag
-                IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
-                H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, 0_u8, stream_id, grpc_hdr.to_slice, body)
-              end
-              write_headers_locked(stream_id, trailers, true, max_sz)
               @io.flush
             end
+            prepared.each do |cflag, body|
+              write_grpc_body(stream_id, cflag, body, end_stream: false)
+            end
+            write_headers(stream_id, trailers, end_stream: true)
+          ensure
+            owned_bufs.try(&.each { |b| BufferPool.checkin(b) })
+          end
+        end
+
+        # Writes a `FlightData(data_header, data_body)` protobuf gRPC message directly
+        # over flow-controlled DATA frames WITHOUT allocating a `FlightData#to_proto`
+        # GC buffer (zero-copy when uncompressed, pooled off-GC buffer when compressed).
+        def write_flight_data_message(
+          stream_id : UInt32,
+          data_header : Bytes,
+          data_body : Bytes,
+          end_stream : Bool = false,
+          compression : String? = nil,
+        ) : Nil
+          if compression.nil? || compression.empty? || compression == "identity"
+            write_uncompressed_flight_data(stream_id, data_header, data_body, end_stream)
             return
           end
 
-          # Fallback: stream individually with full flow control
-          @write_mutex.synchronize do
-            write_headers_locked(stream_id, resp_headers, false, max_sz)
-            @io.flush
+          # Assemble FlightData protobuf into pooled off-GC buffer, then compress into
+          # a second pooled off-GC buffer (zero GC allocations).
+          est = data_header.size + data_body.size + 16
+          BufferPool.with_buffer(est) do |proto_buf|
+            encode_flight_data_proto_into(proto_buf, data_header, data_body)
+            with_prepared_grpc_body(proto_buf.to_slice, compression) do |cflag, body|
+              write_grpc_body(stream_id, cflag, body, end_stream: end_stream)
+            end
           end
-          prepared.each do |cflag, body|
-            write_grpc_body(stream_id, cflag, body, end_stream: false)
+        end
+
+        # Writes response HEADERS + a single `FlightData(data_header, data_body)` message
+        # atomically in one flushed TCP write when it fits in the send window.
+        def write_headers_and_flight_data_message(
+          stream_id : UInt32,
+          header_block : Bytes,
+          data_header : Bytes,
+          data_body : Bytes,
+          end_stream : Bool = false,
+          compression : String? = nil,
+        ) : Nil
+          if compression.nil? || compression.empty? || compression == "identity"
+            tag2_buf = uninitialized UInt8[8]
+            tag1000_buf = uninitialized UInt8[8]
+            tag2_len, tag1000_len = encode_flight_data_tags(data_header.size, data_body.size, tag2_buf.to_slice, tag1000_buf.to_slice)
+            proto_len = tag2_len + data_header.size + tag1000_len + data_body.size
+            total_len = 5 + proto_len
+            max_sz = peer_max_frame_size
+
+            if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
+              grpc_hdr = uninitialized UInt8[5]
+              grpc_hdr[0] = 0_u8
+              IO::ByteFormat::BigEndian.encode(proto_len.to_u32, grpc_hdr.to_slice[1, 4])
+              data_flags = end_stream ? FLAG_END_STREAM : 0_u8
+              @write_mutex.synchronize do
+                write_headers_locked(stream_id, header_block, false, max_sz)
+                write_flight_data_frame_locked(
+                  data_flags, stream_id, grpc_hdr.to_slice,
+                  tag2_buf.to_slice[0, tag2_len], data_header,
+                  tag1000_buf.to_slice[0, tag1000_len], data_body
+                )
+                @io.flush
+              end
+              return
+            end
+
+            @write_mutex.synchronize do
+              write_headers_locked(stream_id, header_block, false, max_sz)
+              @io.flush
+            end
+            write_uncompressed_flight_data(stream_id, data_header, data_body, end_stream)
+            return
           end
-          write_headers(stream_id, trailers, end_stream: true)
+
+          est = data_header.size + data_body.size + 16
+          BufferPool.with_buffer(est) do |proto_buf|
+            encode_flight_data_proto_into(proto_buf, data_header, data_body)
+            write_headers_and_grpc_message(stream_id, header_block, proto_buf.to_slice, end_stream: end_stream, compression: compression)
+          end
+        end
+
+        # Writes response HEADERS + multiple `FlightData(data_header, data_body)` messages +
+        # trailer HEADERS(END_STREAM) in ONE flushed TCP write without allocating `FlightData#to_proto`.
+        def write_multi_flight_data_response(
+          stream_id : UInt32,
+          resp_headers : Bytes,
+          messages : Array({Bytes, Bytes}),
+          trailers : Bytes,
+          compression : String? = nil,
+        ) : Nil
+          if compression.nil? || compression.empty? || compression == "identity"
+            max_sz = peer_max_frame_size
+            total_data = 0
+            all_fit = true
+            tag2_buf = uninitialized UInt8[8]
+            tag1000_buf = uninitialized UInt8[8]
+
+            messages.each do |dh, db|
+              t2, t1000 = encode_flight_data_tags(dh.size, db.size, tag2_buf.to_slice, tag1000_buf.to_slice)
+              fl = 5 + t2 + dh.size + t1000 + db.size
+              all_fit = false if fl > max_sz
+              total_data += fl
+            end
+
+            if all_fit && (total_data == 0 || try_reserve_send_window_exact(stream_id, total_data))
+              grpc_hdr = uninitialized UInt8[5]
+              grpc_hdr[0] = 0_u8
+              @write_mutex.synchronize do
+                write_headers_locked(stream_id, resp_headers, false, max_sz)
+                messages.each do |dh, db|
+                  t2, t1000 = encode_flight_data_tags(dh.size, db.size, tag2_buf.to_slice, tag1000_buf.to_slice)
+                  proto_len = t2 + dh.size + t1000 + db.size
+                  IO::ByteFormat::BigEndian.encode(proto_len.to_u32, grpc_hdr.to_slice[1, 4])
+                  write_flight_data_frame_locked(
+                    0_u8, stream_id, grpc_hdr.to_slice,
+                    tag2_buf.to_slice[0, t2], dh,
+                    tag1000_buf.to_slice[0, t1000], db
+                  )
+                end
+                write_headers_locked(stream_id, trailers, true, max_sz)
+                @io.flush
+              end
+              return
+            end
+
+            @write_mutex.synchronize do
+              write_headers_locked(stream_id, resp_headers, false, max_sz)
+              @io.flush
+            end
+            messages.each do |dh, db|
+              write_uncompressed_flight_data(stream_id, dh, db, false)
+            end
+            write_headers(stream_id, trailers, end_stream: true)
+            return
+          end
+
+          # Compressed path: assemble + compress each message into pooled off-GC buffers
+          owned_bufs = Array(NativeByteBuffer).new(messages.size)
+          begin
+            proto_slices = Array(Bytes).new(messages.size)
+            messages.each do |dh, db|
+              buf = BufferPool.checkout(dh.size + db.size + 16)
+              owned_bufs << buf
+              encode_flight_data_proto_into(buf, dh, db)
+              proto_slices << buf.to_slice
+            end
+            write_multi_grpc_response(stream_id, resp_headers, proto_slices, trailers, compression: compression)
+          ensure
+            owned_bufs.each { |b| BufferPool.checkin(b) }
+          end
         end
 
         # Writes a gRPC length-prefixed message over flow-controlled DATA frames
@@ -1423,18 +2239,214 @@ module Querious
           end_stream : Bool = false,
           compression : String? = nil,
         ) : Nil
-          compressed_flag, body = prepare_grpc_body(proto_bytes, compression)
-          write_grpc_body(stream_id, compressed_flag, body, end_stream: end_stream)
+          with_prepared_grpc_body(proto_bytes, compression) do |compressed_flag, body|
+            write_grpc_body(stream_id, compressed_flag, body, end_stream: end_stream)
+          end
         end
 
-        private def prepare_grpc_body(proto_bytes : Bytes, compression : String?) : {UInt8, Bytes}
+        private def write_varint_slice(value : UInt64, dst : Bytes, offset : Int32) : Int32
+          v = value
+          pos = offset
+          loop do
+            b = (v & 0x7F_u64).to_u8
+            v >>= 7
+            if v != 0_u64
+              dst[pos] = b | 0x80_u8
+              pos += 1
+            else
+              dst[pos] = b
+              pos += 1
+              break
+            end
+          end
+          pos
+        end
+
+        private def encode_flight_data_tags(
+          header_len : Int32,
+          body_len : Int32,
+          tag2_buf : Bytes,
+          tag1000_buf : Bytes,
+        ) : {Int32, Int32}
+          t2 = 0
+          if header_len > 0
+            tag2_buf[0] = 0x12_u8 # (2 << 3) | WIRE_LEN(2)
+            t2 = write_varint_slice(header_len.to_u64, tag2_buf, 1)
+          end
+          t1000 = 0
+          if body_len > 0
+            # (1000 << 3) | WIRE_LEN(2) = 8002 -> varint [0xC2, 0x3E]
+            tag1000_buf[0] = 0xC2_u8
+            tag1000_buf[1] = 0x3E_u8
+            t1000 = write_varint_slice(body_len.to_u64, tag1000_buf, 2)
+          end
+          {t2, t1000}
+        end
+
+        private def encode_flight_data_proto_into(buf : NativeByteBuffer, data_header : Bytes, data_body : Bytes) : Nil
+          tag2_buf = uninitialized UInt8[8]
+          tag1000_buf = uninitialized UInt8[8]
+          t2, t1000 = encode_flight_data_tags(data_header.size, data_body.size, tag2_buf.to_slice, tag1000_buf.to_slice)
+          buf.write(tag2_buf.to_slice[0, t2]) if t2 > 0
+          buf.write(data_header) unless data_header.empty?
+          buf.write(tag1000_buf.to_slice[0, t1000]) if t1000 > 0
+          buf.write(data_body) unless data_body.empty?
+        end
+
+        private def write_flight_data_frame_locked(
+          flags : UInt8,
+          stream_id : UInt32,
+          grpc_hdr : Bytes,
+          tag2 : Bytes,
+          data_header : Bytes,
+          tag1000 : Bytes,
+          data_body : Bytes,
+        ) : Nil
+          len = grpc_hdr.size + tag2.size + data_header.size + tag1000.size + data_body.size
+          hdr = uninitialized UInt8[9]
+          hdr[0] = ((len >> 16) & 0xFF).to_u8
+          hdr[1] = ((len >> 8) & 0xFF).to_u8
+          hdr[2] = (len & 0xFF).to_u8
+          hdr[3] = FRAME_DATA
+          hdr[4] = flags
+          sid = stream_id & 0x7FFF_FFFF_u32
+          hdr[5] = ((sid >> 24) & 0xFF).to_u8
+          hdr[6] = ((sid >> 16) & 0xFF).to_u8
+          hdr[7] = ((sid >> 8) & 0xFF).to_u8
+          hdr[8] = (sid & 0xFF).to_u8
+          @io.write(hdr.to_slice)
+          @io.write(grpc_hdr)
+          @io.write(tag2) unless tag2.empty?
+          @io.write(data_header) unless data_header.empty?
+          @io.write(tag1000) unless tag1000.empty?
+          @io.write(data_body) unless data_body.empty?
+        end
+
+        private def write_uncompressed_flight_data(
+          stream_id : UInt32,
+          data_header : Bytes,
+          data_body : Bytes,
+          end_stream : Bool,
+        ) : Nil
+          tag2_buf = uninitialized UInt8[8]
+          tag1000_buf = uninitialized UInt8[8]
+          t2, t1000 = encode_flight_data_tags(data_header.size, data_body.size, tag2_buf.to_slice, tag1000_buf.to_slice)
+          tag2 = tag2_buf.to_slice[0, t2]
+          tag1000 = tag1000_buf.to_slice[0, t1000]
+          proto_len = t2 + data_header.size + t1000 + data_body.size
+          total = 5 + proto_len
+
+          grpc_hdr = uninitialized UInt8[5]
+          grpc_hdr[0] = 0_u8
+          IO::ByteFormat::BigEndian.encode(proto_len.to_u32, grpc_hdr.to_slice[1, 4])
+
+          # Fast path: entire FlightData fits in a single HTTP/2 DATA frame
+          max_sz = peer_max_frame_size
+          if total <= max_sz && try_reserve_send_window_exact(stream_id, total)
+            flags = end_stream ? FLAG_END_STREAM : 0_u8
+            @write_mutex.synchronize do
+              write_flight_data_frame_locked(flags, stream_id, grpc_hdr.to_slice, tag2, data_header, tag1000, data_body)
+              @io.flush
+            end
+            return
+          end
+
+          # Multi-frame path: stream the 5 logical segments across flow-controlled DATA frames
+          # without copying `data_body`!
+          segments = StaticArray(Bytes, 5).new(Bytes.empty)
+          segments[0] = grpc_hdr.to_slice
+          segments[1] = tag2
+          segments[2] = data_header
+          segments[3] = tag1000
+          segments[4] = data_body
+
+          seg_idx = 0
+          seg_off = 0
+          remaining = total
+
+          while remaining > 0
+            chunk_len = try_reserve_send_window(stream_id, remaining)
+            if chunk_len == 0
+              @write_mutex.synchronize { @io.flush } if remaining < total
+              chunk_len = reserve_send_window(stream_id, remaining)
+            end
+            is_last = (chunk_len == remaining)
+            flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
+
+            hdr = uninitialized UInt8[9]
+            hdr[0] = ((chunk_len >> 16) & 0xFF).to_u8
+            hdr[1] = ((chunk_len >> 8) & 0xFF).to_u8
+            hdr[2] = (chunk_len & 0xFF).to_u8
+            hdr[3] = FRAME_DATA
+            hdr[4] = flags
+            sid = stream_id & 0x7FFF_FFFF_u32
+            hdr[5] = ((sid >> 24) & 0xFF).to_u8
+            hdr[6] = ((sid >> 16) & 0xFF).to_u8
+            hdr[7] = ((sid >> 8) & 0xFF).to_u8
+            hdr[8] = (sid & 0xFF).to_u8
+
+            @write_mutex.synchronize do
+              @io.write(hdr.to_slice)
+              to_write = chunk_len
+              while to_write > 0
+                seg = segments[seg_idx]
+                avail = seg.size - seg_off
+                if avail == 0
+                  seg_idx += 1
+                  seg_off = 0
+                  next
+                end
+                take = Math.min(avail, to_write)
+                @io.write(seg[seg_off, take])
+                seg_off += take
+                to_write -= take
+                if seg_off == seg.size
+                  seg_idx += 1
+                  seg_off = 0
+                end
+              end
+              @io.flush if is_last
+            end
+            remaining -= chunk_len
+          end
+        end
+
+        private def with_prepared_grpc_body(proto_bytes : Bytes, compression : String?, & : UInt8, Bytes ->) : Nil
+          case compression
+          when nil, "", "identity"
+            yield 0_u8, proto_bytes
+          when "gzip"
+            Gzip.with_compressed(proto_bytes) { |comp| yield 1_u8, comp }
+          when "zstd"
+            Zstd.with_compressed(proto_bytes) { |comp| yield 1_u8, comp }
+          else
+            raise UnsupportedError.new("Unsupported gRPC compression encoding: #{compression.inspect}")
+          end
+        end
+
+        private def prepare_grpc_body_pooled(proto_bytes : Bytes, compression : String?) : {UInt8, Bytes, NativeByteBuffer?}
           case compression
           when "gzip"
-            {1_u8, Gzip.compress(proto_bytes)}
+            buf = BufferPool.checkout(Math.max(1024, proto_bytes.size // 2 + 64))
+            begin
+              Gzip.compress_into(proto_bytes, buf)
+              {1_u8, buf.to_slice, buf}
+            rescue ex
+              BufferPool.checkin(buf)
+              raise ex
+            end
           when "zstd"
-            {1_u8, Zstd.compress(proto_bytes)}
+            bound = LibZstd.compress_bound(proto_bytes.size.to_u64).to_i32
+            buf = BufferPool.checkout(bound)
+            begin
+              Zstd.compress_into(proto_bytes, buf)
+              {1_u8, buf.to_slice, buf}
+            rescue ex
+              BufferPool.checkin(buf)
+              raise ex
+            end
           when nil, "", "identity"
-            {0_u8, proto_bytes}
+            {0_u8, proto_bytes, nil}
           else
             raise UnsupportedError.new("Unsupported gRPC compression encoding: #{compression.inspect}")
           end
@@ -1482,17 +2494,18 @@ module Querious
               offset += chunk_len
             end
           else
-            # Tiny flow-control window (< 5 bytes): fall back to contiguous framed buffer
-            framed = Bytes.new(total)
-            grpc_hdr.to_slice.copy_to(framed)
-            body.copy_to(framed + 5) if body.size > 0
-            # First chunk already reserved above
-            is_last = first_chunk == total
-            flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
-            @write_mutex.synchronize do
-              H2Grpc.write_frame(@io, FRAME_DATA, flags, stream_id, framed[0, first_chunk])
+            # Tiny flow-control window (< 5 bytes): assemble in pooled off-GC buffer
+            BufferPool.with_buffer(total) do |buf|
+              buf.write(grpc_hdr.to_slice)
+              buf.write(body) if body.size > 0
+              framed = buf.to_slice
+              is_last = first_chunk == total
+              flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
+              @write_mutex.synchronize do
+                H2Grpc.write_frame(@io, FRAME_DATA, flags, stream_id, framed[0, first_chunk])
+              end
+              write_data(stream_id, framed[first_chunk..], end_stream: end_stream) unless is_last
             end
-            write_data(stream_id, framed[first_chunk..], end_stream: end_stream) unless is_last
           end
         end
 
@@ -1664,13 +2677,18 @@ module Querious
         getter max_message_bytes : Int32
         getter max_decompressed_bytes : Int32
 
-        @buf = IO::Memory.new
+        @buf : IO::Memory? = nil
         @read_pos = 0
-        # Direct exact-sized assembly buffer for multi-frame uncompressed messages
-        # (eliminates repeated IO::Memory doubling/memcpy on 16 KiB frame boundaries).
+        # Direct exact-sized assembly buffer for multi-frame messages (GC path)
         @asm_buf : Bytes? = nil
         @asm_filled : Int32 = 0
         @asm_compressed : UInt8 = 0_u8
+        # Off-GC pooled assembly & pending buffers for zero-GC pooled decoding path
+        @asm_native : NativeByteBuffer? = nil
+        @asm_native_target : Int32 = 0
+        @asm_native_compressed : UInt8 = 0_u8
+        @pending_native : NativeByteBuffer? = nil
+        @pending_read_pos : Int32 = 0
 
         def initialize(
           @gzip : Bool = false,
@@ -1680,10 +2698,197 @@ module Querious
         )
         end
 
+        def close : Nil
+          if b = @asm_native
+            @asm_native = nil
+            @asm_native_target = 0
+            BufferPool.checkin(b)
+          end
+          if p = @pending_native
+            @pending_native = nil
+            @pending_read_pos = 0
+            BufferPool.checkin(p)
+          end
+        end
+
         def push(chunk : Bytes) : Nil
           return if chunk.empty?
-          @buf.seek(0, IO::Seek::End)
-          @buf.write(chunk)
+          io = @buf ||= IO::Memory.new
+          io.seek(0, IO::Seek::End)
+          io.write(chunk)
+        end
+
+        # Zero-GC-allocation message decoder yielding exclusively owned `PooledMessage`s
+        # backed by `NativeByteBuffer`s from `BufferPool`. The yielded `PooledMessage`
+        # NEVER aliases `chunk`, so callers can safely reuse a connection frame scratch
+        # buffer and hand the `PooledMessage` across fibers/threads (calling `#release`
+        # once consumed).
+        def push_and_each_pooled_message(chunk : Bytes, & : PooledMessage ->) : Nil
+          cur = chunk
+          while !cur.empty?
+            # 1. Fast continuation of an in-flight off-GC multi-frame assembly
+            if abuf = @asm_native
+              rem = @asm_native_target - abuf.size
+              if cur.size <= rem
+                abuf.write(cur)
+                if abuf.size == @asm_native_target
+                  cflag = @asm_native_compressed
+                  @asm_native = nil
+                  @asm_native_target = 0
+                  yield finalize_pooled_assembly(abuf, cflag)
+                end
+                return
+              else
+                abuf.write(cur[0, rem])
+                cflag = @asm_native_compressed
+                @asm_native = nil
+                @asm_native_target = 0
+                yield finalize_pooled_assembly(abuf, cflag)
+                cur = cur[rem..]
+                next
+              end
+            end
+
+            # 2. Fast path when no partial header/remainder is buffered
+            pbuf = @pending_native
+            if (pbuf.nil? || pbuf.size == @pending_read_pos) && cur.size >= 5
+              compressed = cur[0]
+              raw_len = IO::ByteFormat::BigEndian.decode(UInt32, cur[1, 4])
+              if raw_len > @max_message_bytes.to_u32
+                raise Error.new(
+                  "gRPC message length #{raw_len} exceeds max_message_bytes (#{@max_message_bytes})"
+                )
+              end
+              msg_len = raw_len.to_i32
+
+              if 5 + msg_len <= cur.size
+                body_slice = cur[5, msg_len]
+                msg = build_pooled_message(body_slice, compressed)
+                yield msg
+                if 5 + msg_len == cur.size
+                  return
+                end
+                cur = cur[(5 + msg_len)..]
+                next
+              elsif compressed == 0_u8 || compressed == 1_u8
+                # Multi-frame message: checkout exact-sized off-GC buffer once and fill directly
+                target_buf = BufferPool.checkout(msg_len)
+                avail_body = cur.size - 5
+                target_buf.write(cur[5, avail_body]) if avail_body > 0
+                @asm_native = target_buf
+                @asm_native_target = msg_len
+                @asm_native_compressed = compressed
+                return
+              else
+                raise Error.new("Invalid gRPC compression flag: #{compressed}")
+              end
+            end
+
+            # 3. General path: accumulate fragmented header (< 5 bytes) into off-GC pending buffer
+            pend = @pending_native ||= BufferPool.checkout(1024)
+            pend.write(cur)
+            drain_pending_pooled { |m| yield m }
+            return
+          end
+        end
+
+        private def build_pooled_message(body_slice : Bytes, compressed : UInt8) : PooledMessage
+          if compressed == 0_u8
+            return PooledMessage.empty if body_slice.empty?
+            out_buf = BufferPool.checkout(body_slice.size)
+            out_buf.write(body_slice)
+            PooledMessage.new(out_buf, 0, body_slice.size)
+          elsif compressed == 1_u8
+            decompress_into_pooled_message(body_slice)
+          else
+            raise Error.new("Invalid gRPC compression flag: #{compressed}")
+          end
+        end
+
+        private def finalize_pooled_assembly(abuf : NativeByteBuffer, compressed : UInt8) : PooledMessage
+          if compressed == 0_u8
+            if abuf.empty?
+              BufferPool.checkin(abuf)
+              return PooledMessage.empty
+            end
+            PooledMessage.new(abuf, 0, abuf.size)
+          elsif compressed == 1_u8
+            begin
+              decompress_into_pooled_message(abuf.to_slice)
+            ensure
+              BufferPool.checkin(abuf)
+            end
+          else
+            BufferPool.checkin(abuf)
+            raise Error.new("Invalid gRPC compression flag: #{compressed}")
+          end
+        end
+
+        private def decompress_into_pooled_message(payload : Bytes) : PooledMessage
+          return PooledMessage.empty if payload.empty?
+          enc = @encoding || (@gzip ? "gzip" : nil)
+          out_buf = BufferPool.checkout
+          begin
+            case enc
+            when "gzip"
+              Gzip.decompress_into(payload, out_buf, @max_decompressed_bytes)
+            when "zstd"
+              Zstd.decompress_into(payload, out_buf, @max_decompressed_bytes)
+            else
+              raise UnsupportedError.new("Compressed gRPC message received without gzip or zstd encoding enabled")
+            end
+            if out_buf.empty?
+              BufferPool.checkin(out_buf)
+              PooledMessage.empty
+            else
+              PooledMessage.new(out_buf, 0, out_buf.size)
+            end
+          rescue ex
+            BufferPool.checkin(out_buf)
+            raise ex
+          end
+        end
+
+        private def drain_pending_pooled(& : PooledMessage ->) : Nil
+          pend = @pending_native
+          return unless pend
+          loop do
+            available = pend.size - @pending_read_pos
+            break if available < 5
+            raw = pend.to_slice
+            compressed = raw[@pending_read_pos]
+            raw_len = IO::ByteFormat::BigEndian.decode(UInt32, raw[@pending_read_pos + 1, 4])
+            if raw_len > @max_message_bytes.to_u32
+              raise Error.new(
+                "gRPC message length #{raw_len} exceeds max_message_bytes (#{@max_message_bytes})"
+              )
+            end
+            msg_len = raw_len.to_i32
+            if available < 5 + msg_len
+              # Transition to direct exact-sized assembly if payload is larger than remaining
+              if (compressed == 0_u8 || compressed == 1_u8) && msg_len > 0
+                target_buf = BufferPool.checkout(msg_len)
+                avail_body = available - 5
+                target_buf.write(raw[@pending_read_pos + 5, avail_body]) if avail_body > 0
+                pend.clear
+                @pending_read_pos = 0
+                @asm_native = target_buf
+                @asm_native_target = msg_len
+                @asm_native_compressed = compressed
+              end
+              return
+            end
+
+            body_slice = raw[@pending_read_pos + 5, msg_len]
+            @pending_read_pos += 5 + msg_len
+            msg = build_pooled_message(body_slice, compressed)
+            yield msg
+          end
+
+          if @pending_read_pos > 0 && @pending_read_pos == pend.size
+            pend.clear
+            @pending_read_pos = 0
+          end
         end
 
         # Zero-copy fast path when a complete uncompressed message arrives in a single
@@ -1716,7 +2921,8 @@ module Querious
               end
             end
 
-            if @buf.size == 0 && @read_pos == 0 && cur.size >= 5
+            io_buf = @buf
+            if (io_buf.nil? || io_buf.size == 0) && @read_pos == 0 && cur.size >= 5
               compressed = cur[0]
               raw_len = IO::ByteFormat::BigEndian.decode(UInt32, cur[1, 4])
               if raw_len > @max_message_bytes.to_u32
@@ -1769,11 +2975,13 @@ module Querious
         end
 
         def each_message(&) : Nil
+          io_buf = @buf
+          return unless io_buf
           loop do
-            available = @buf.size - @read_pos
+            available = io_buf.size - @read_pos
             break if available < 5
 
-            raw = @buf.to_slice
+            raw = io_buf.to_slice
             compressed = raw[@read_pos]
             raw_len = IO::ByteFormat::BigEndian.decode(UInt32, raw[@read_pos + 1, 4])
             if raw_len > @max_message_bytes.to_u32
@@ -1784,10 +2992,10 @@ module Querious
             msg_len = raw_len.to_i32
             break if available < 5 + msg_len
 
-            if compressed == 0_u8 && @read_pos == 0 && 5 + msg_len == @buf.size
+            if compressed == 0_u8 && @read_pos == 0 && 5 + msg_len == io_buf.size
               # Transfer ownership of the exact-sized accumulated buffer with zero copy!
               payload = raw[5, msg_len]
-              @buf = IO::Memory.new
+              @buf = nil
               @read_pos = 0
               yield payload
               return
@@ -1815,8 +3023,8 @@ module Querious
           end
 
           # Compact buffer when fully consumed
-          if @read_pos > 0 && @read_pos == @buf.size
-            @buf.clear
+          if @read_pos > 0 && @read_pos == io_buf.size
+            io_buf.clear
             @read_pos = 0
           end
         end

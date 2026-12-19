@@ -1290,4 +1290,178 @@ describe "Querious Arrow Flight HTTP/2 gRPC Server & Client" do
       end
     end
   end
+
+  describe "Pooled NativeByteBuffer & Zero-GC HTTP/2 gRPC Framing" do
+    it "checks out, reuses, caps pooled count, and evicts oversized buffers in H2Grpc::BufferPool" do
+      Querious::Flight::H2Grpc::BufferPool.clear
+      Querious::Flight::H2Grpc::BufferPool.pooled_count.should eq(0)
+
+      b1 = Querious::Flight::H2Grpc::BufferPool.checkout(256)
+      b1.write("flight-frame".to_slice)
+      b1.size.should eq(12)
+      Querious::Flight::H2Grpc::BufferPool.checkin(b1)
+      Querious::Flight::H2Grpc::BufferPool.pooled_count.should eq(1)
+
+      # Reuses the exact same off-GC buffer, cleared
+      b2 = Querious::Flight::H2Grpc::BufferPool.checkout(256)
+      b2.same?(b1).should be_true
+      b2.size.should eq(0)
+      Querious::Flight::H2Grpc::BufferPool.checkin(b2)
+      Querious::Flight::H2Grpc::BufferPool.pooled_count.should eq(1)
+
+      # Oversized buffer (> 4 MiB MAX_RETAINED_BYTES) is freed instead of retained
+      huge = Querious::Flight::H2Grpc::BufferPool.checkout(5 * 1024 * 1024)
+      Querious::Flight::H2Grpc::BufferPool.checkin(huge)
+      Querious::Flight::H2Grpc::BufferPool.pooled_count.should eq(1)
+
+      # Pool count never exceeds MAX_POOLED
+      many = Array(Querious::Flight::H2Grpc::NativeByteBuffer).new(Querious::Flight::H2Grpc::BufferPool::MAX_POOLED + 4) do
+        Querious::Flight::H2Grpc::BufferPool.checkout(512)
+      end
+      many.each { |b| Querious::Flight::H2Grpc::BufferPool.checkin(b) }
+      Querious::Flight::H2Grpc::BufferPool.pooled_count.should eq(Querious::Flight::H2Grpc::BufferPool::MAX_POOLED)
+    end
+
+    it "is 100% fiber-safe and thread-safe under concurrent gzip/zstd with_decompressed and pooled GrpcMessageDecoder" do
+      fiber_count = 10
+      iters = 20
+      done = Channel(Exception?).new(fiber_count)
+
+      fiber_count.times do |f|
+        raw = ("flight-worker-#{f}-payload-" * 500).to_slice
+        enc = f.even? ? "zstd" : "gzip"
+        framed = Querious::Flight::H2Grpc.encode_grpc_message(raw, compression: enc)
+        comp = enc == "zstd" ? Querious::Flight::H2Grpc::Zstd.compress(raw) : Querious::Flight::H2Grpc::Gzip.compress(raw)
+
+        spawn do
+          err : Exception? = nil
+          begin
+            iters.times do |iter|
+              if enc == "zstd"
+                Querious::Flight::H2Grpc::Zstd.with_decompressed(comp) do |out_bytes|
+                  raise "Zstd mismatch in fiber #{f}" unless out_bytes == raw
+                end
+              else
+                Querious::Flight::H2Grpc::Gzip.with_decompressed(comp) do |out_bytes|
+                  raise "Gzip mismatch in fiber #{f}" unless out_bytes == raw
+                end
+              end
+
+              # Also exercise fragmented multi-frame pooled decoding + release
+              dec = Querious::Flight::H2Grpc::GrpcMessageDecoder.new(gzip: enc == "gzip", encoding: enc)
+              begin
+                got = [] of Bytes
+                split_pt = Math.min(framed.size // 2, 17)
+                dec.push_and_each_pooled_message(framed[0, split_pt]) do |pm|
+                  begin
+                    got << pm.to_gc_bytes
+                  ensure
+                    pm.release
+                  end
+                end
+                dec.push_and_each_pooled_message(framed[split_pt..]) do |pm|
+                  begin
+                    got << pm.to_gc_bytes
+                  ensure
+                    pm.release
+                  end
+                end
+                raise "Bad pooled decode count in fiber #{f}" unless got.size == 1 && got[0] == raw
+              ensure
+                dec.close
+              end
+              Fiber.yield if (iter & 3) == 0
+            end
+          rescue ex
+            err = ex
+          ensure
+            done.send(err)
+          end
+        end
+      end
+
+      fiber_count.times do
+        if ex = done.receive
+          raise ex
+        end
+      end
+    end
+
+    it "streams concurrent multiplexed DoGet RPCs over reused buffers with zero data corruption" do
+      with_checked_pool do |server_pool|
+        with_checked_pool do |client_pool|
+          schema = Querious::Columnar::Schema.new([
+            Querious::Columnar::Field.new("id", Querious::Columnar::DataType.int64, false),
+            Querious::Columnar::Field.new("tag", Querious::Columnar::DataType.utf8_view, false),
+          ])
+          session = Querious::Session.new(runtime_env: Querious::RuntimeEnv.new(memory_pool: server_pool))
+          tables = Array(Querious::MemoryTable).new(4) do |t|
+            ids = Array(Int64).new(500) { |i| (t * 1000 + i).to_i64 }
+            tags = Array(String).new(500) { |i| "tbl-#{t}-row-#{i}" }
+            batch = Querious::Columnar::RecordBatch.new(schema, [
+              Querious::Columnar::Int64Array.from_values(ids, pool: server_pool),
+              Querious::Columnar::Utf8ViewArray.from_values(tags, pool: server_pool),
+            ] of Querious::Columnar::ColumnArray)
+            session.register_batches("tbl_#{t}", schema, [batch])
+          end
+
+          service = Querious::Flight::QueriousFlightService.new(session)
+          server = Querious::Flight::FlightServer.new(service, host: "127.0.0.1", port: 0, pool: server_pool, compression: "zstd")
+          server.start
+          client = Querious::Flight::FlightClient.connect("127.0.0.1", server.port, compression: "zstd")
+
+          begin
+            done = Channel(Exception?).new(8)
+            8.times do |worker|
+              t = worker % 4
+              ticket = Querious::Flight::Ticket.new("table:tbl_#{t}".to_slice)
+              spawn do
+                err : Exception? = nil
+                begin
+                  5.times do
+                    stream = client.do_get(ticket, pool: client_pool)
+                    total = 0
+                    begin
+                      stream.each_batch do |b|
+                        begin
+                          id_col = b[0].as(Querious::Columnar::Int64Array)
+                          tag_col = b[1].as(Querious::Columnar::Utf8ViewArray)
+                          b.row_count.times do |r|
+                            expected_id = (t * 1000 + total + r).to_i64
+                            if id_col[r] != expected_id || tag_col[r] != "tbl-#{t}-row-#{total + r}"
+                              raise "Data corruption in worker #{worker} row #{total + r}"
+                            end
+                          end
+                          total += b.row_count
+                        ensure
+                          b.release
+                        end
+                      end
+                    ensure
+                      stream.close
+                    end
+                    raise "Expected 500 rows, got #{total}" unless total == 500
+                  end
+                rescue ex
+                  err = ex
+                ensure
+                  done.send(err)
+                end
+              end
+            end
+
+            8.times do
+              if ex = done.receive
+                raise ex
+              end
+            end
+          ensure
+            client.close
+            server.stop
+            tables.each(&.release)
+          end
+        end
+      end
+    end
+  end
 end

@@ -141,12 +141,111 @@ module Querious
         decode_batch(body, schema, pool)
       end
 
+      # Encodes `batch` into `{data_header, data_body}` directly inside `buf`
+      # (off-GC `NativeByteBuffer`) via `ArrowIpc::WireCodec.write_record_batch`,
+      # eliminating per-batch GC `Bytes.new` body allocations.
+      # The returned slices alias `buf` and remain valid only while `buf` is owned.
+      def encode_flight_batch_into(
+        buf : H2Grpc::NativeByteBuffer,
+        batch : Columnar::RecordBatch,
+        pool : Columnar::MemoryPool,
+      ) : {Bytes, Bytes}
+        buf.clear
+        meta_total, body_len = ArrowIpc::WireCodec.write_record_batch(buf, batch, pool)
+        raw = buf.to_slice
+        header = meta_total > 8 ? raw[8, meta_total - 8] : Bytes.empty
+        body = body_len > 0_i64 ? raw[meta_total, body_len.to_i32] : Bytes.empty
+        {header, body}
+      end
+
+      # Encodes `batch` into a pooled off-GC buffer, yields `{data_header, data_body}`,
+      # and returns the buffer to `H2Grpc::BufferPool` in `ensure`.
+      def with_encoded_flight_batch(
+        batch : Columnar::RecordBatch,
+        pool : Columnar::MemoryPool,
+        & : Bytes, Bytes -> T
+      ) : T forall T
+        H2Grpc::BufferPool.with_buffer do |buf|
+          header, body = encode_flight_batch_into(buf, batch, pool)
+          yield header, body
+        end
+      end
+
+      # Zero-copy Protobuf scanner for `FlightData` returning `{data_header, data_body}`
+      # slices directly aliasing `bytes` (zero `IO::Memory` / `Bytes.new` allocations).
+      def parse_flight_data_slices(bytes : Bytes) : {Bytes, Bytes}
+        hdr = Bytes.empty
+        body = Bytes.empty
+        ptr = bytes.to_unsafe
+        len = bytes.size
+        pos = 0
+
+        while pos < len
+          # Read varint tag
+          tag = 0_u64
+          shift = 0
+          loop do
+            raise Error.new("Unexpected EOF in FlightData protobuf tag") if pos >= len
+            b = ptr[pos]
+            pos += 1
+            tag |= (b.to_u64 & 0x7F_u64) << shift
+            break if (b & 0x80_u8) == 0_u8
+            shift += 7
+            raise Error.new("FlightData protobuf tag varint overflow") if shift >= 64
+          end
+
+          fn = (tag >> 3).to_i32
+          wt = (tag & 0x07_u64).to_i32
+
+          case wt
+          when 2 # WIRE_LEN
+            flen = 0_u64
+            fshift = 0
+            loop do
+              raise Error.new("Unexpected EOF in FlightData protobuf length") if pos >= len
+              b = ptr[pos]
+              pos += 1
+              flen |= (b.to_u64 & 0x7F_u64) << fshift
+              break if (b & 0x80_u8) == 0_u8
+              fshift += 7
+              raise Error.new("FlightData protobuf length varint overflow") if fshift >= 64
+            end
+            n = flen.to_i32
+            raise Error.new("Unexpected EOF in FlightData protobuf payload") if n < 0 || pos + n > len
+            if fn == 2
+              hdr = n > 0 ? Bytes.new(ptr + pos, n) : Bytes.empty
+            elsif fn == 1000
+              body = n > 0 ? Bytes.new(ptr + pos, n) : Bytes.empty
+            end
+            pos += n
+          when 0 # WIRE_VARINT
+            loop do
+              raise Error.new("Unexpected EOF in FlightData protobuf varint") if pos >= len
+              b = ptr[pos]
+              pos += 1
+              break if (b & 0x80_u8) == 0_u8
+            end
+          when 1 # WIRE_FIXED64
+            raise Error.new("Unexpected EOF skipping fixed64") if pos + 8 > len
+            pos += 8
+          when 5 # WIRE_FIXED32
+            raise Error.new("Unexpected EOF skipping fixed32") if pos + 4 > len
+            pos += 4
+          else
+            raise Error.new("Unknown FlightData protobuf wire type: #{wt}")
+          end
+        end
+
+        {hdr, body}
+      end
+
       # Legacy single-buffer batch encoder kept for backward compatibility.
       # Flight `DoGet`/`DoPut` should use `#encode_flight_batch`.
       def encode_batch(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Bytes
-        io = IO::Memory.new
-        ColumnarSpillCodec.write_batch(io, batch, pool)
-        io.to_slice
+        H2Grpc::BufferPool.with_buffer do |buf|
+          ColumnarSpillCodec.write_batch(buf, batch, pool)
+          buf.to_gc_bytes
+        end
       end
 
       # Legacy single-buffer batch decoder kept for backward compatibility.
@@ -409,7 +508,7 @@ module Querious
         getter path : String
         getter headers : Hash(String, String)
         getter decoder : H2Grpc::GrpcMessageDecoder
-        getter messages : Array(Bytes)
+        getter messages : Array(H2Grpc::PooledMessage)
         property unacked_rx : UInt32 = 0_u32
 
         def initialize(
@@ -417,7 +516,13 @@ module Querious
           @headers : Hash(String, String),
           @decoder : H2Grpc::GrpcMessageDecoder,
         )
-          @messages = [] of Bytes
+          @messages = [] of H2Grpc::PooledMessage
+        end
+
+        def release : Nil
+          @decoder.close
+          @messages.each(&.release)
+          @messages.clear
         end
       end
 
@@ -435,6 +540,9 @@ module Querious
         writer : H2Grpc::ConnectionWriter? = nil
         active_mutex = Mutex.new
         active_cancels = {} of UInt32 => CancellationToken
+        inbound_streams = {} of UInt32 => InboundStreamState
+        frame_scratch : H2Grpc::NativeByteBuffer? = nil
+        pending_hdr_buf : H2Grpc::NativeByteBuffer? = nil
 
         begin
           if tls_ctx = @tls_context
@@ -444,10 +552,10 @@ module Querious
             io = ssl_socket
           end
 
-          # Read and validate HTTP/2 client connection preface
-          preface = Bytes.new(H2Grpc::PREFACE.size)
-          io.read_fully(preface)
-          return unless preface == H2Grpc::PREFACE
+          # Read and validate HTTP/2 client connection preface (stack-allocated)
+          preface = uninitialized UInt8[24]
+          io.read_fully(preface.to_slice)
+          return unless preface.to_slice == H2Grpc::PREFACE
 
           conn_writer = H2Grpc::ConnectionWriter.new(io, write_timeout: @write_timeout)
           writer = conn_writer
@@ -460,14 +568,16 @@ module Querious
           )
 
           hpack_decoder = H2Grpc::Hpack::Decoder.new
-          inbound_streams = {} of UInt32 => InboundStreamState
           last_stream_id = 0_u32
           conn_unacked_rx = 0_u32
           rx_window_threshold = Math.max(1_u32, @initial_window // 2_u32)
 
           pending_hdr_stream : UInt32? = nil
           pending_hdr_end_stream = false
-          pending_hdr_buf = IO::Memory.new
+          frame_buf = H2Grpc::BufferPool.checkout(65_536)
+          frame_scratch = frame_buf
+          hdr_buf = H2Grpc::BufferPool.checkout(1024)
+          pending_hdr_buf = hdr_buf
 
           loop do
             active_count = active_mutex.synchronize { active_cancels.size } + inbound_streams.size
@@ -478,7 +588,7 @@ module Querious
             end
 
             frame = begin
-              H2Grpc.read_frame(io, max_frame_size: @max_frame_size.to_i32)
+              H2Grpc.read_frame_into(io, frame_buf, max_frame_size: @max_frame_size.to_i32)
             rescue ex : IO::TimeoutError
               still_idle = active_mutex.synchronize { active_cancels.empty? } && inbound_streams.empty?
               if still_idle && @idle_timeout
@@ -518,7 +628,9 @@ module Querious
             when H2Grpc::FRAME_PRIORITY
               # Stream priority hints ignored
             when H2Grpc::FRAME_RST_STREAM
-              inbound_streams.delete(frame.stream_id)
+              if st = inbound_streams.delete(frame.stream_id)
+                st.release
+              end
               conn_writer.on_stream_reset(frame.stream_id)
               if tok = active_mutex.synchronize { active_cancels[frame.stream_id]? }
                 tok.cancel("Client sent RST_STREAM")
@@ -526,7 +638,7 @@ module Querious
               if pending_hdr_stream == frame.stream_id
                 pending_hdr_stream = nil
                 pending_hdr_end_stream = false
-                pending_hdr_buf.clear
+                hdr_buf.clear
               end
             when H2Grpc::FRAME_HEADERS
               last_stream_id = frame.stream_id if frame.stream_id > last_stream_id
@@ -545,18 +657,18 @@ module Querious
               else
                 pending_hdr_stream = frame.stream_id
                 pending_hdr_end_stream = frame.end_stream?
-                pending_hdr_buf.clear
-                pending_hdr_buf.write(frag)
+                hdr_buf.clear
+                hdr_buf.write(frag)
               end
             when H2Grpc::FRAME_CONTINUATION
               next unless pending_hdr_stream == frame.stream_id
-              pending_hdr_buf.write(frame.payload)
+              hdr_buf.write(frame.payload)
               if frame.end_headers?
-                headers = hpack_decoder.decode(pending_hdr_buf.to_slice)
+                headers = hpack_decoder.decode(hdr_buf.to_slice)
                 end_stream = pending_hdr_end_stream
                 pending_hdr_stream = nil
                 pending_hdr_end_stream = false
-                pending_hdr_buf.clear
+                hdr_buf.clear
                 handle_decoded_headers(
                   conn_writer,
                   frame.stream_id,
@@ -586,15 +698,18 @@ module Querious
                 end
                 begin
                   data = H2Grpc.strip_data_payload(frame)
-                  st.decoder.push_and_each_message(data) { |m| st.messages << m }
+                  st.decoder.push_and_each_pooled_message(data) { |m| st.messages << m }
                 rescue ex
-                  inbound_streams.delete(frame.stream_id)
+                  if failed_st = inbound_streams.delete(frame.stream_id)
+                    failed_st.release
+                  end
                   spawn_error_response(conn_writer, frame.stream_id, "13", ex.message || ex.class.name)
                   next
                 end
               end
               if frame.end_stream?
                 if st = inbound_streams.delete(frame.stream_id)
+                  st.decoder.close
                   spawn_rpc(conn_writer, frame.stream_id, st.path, st.headers, st.messages, active_mutex, active_cancels)
                 end
               end
@@ -603,6 +718,10 @@ module Querious
         rescue IO::Error | OpenSSL::SSL::Error | H2Grpc::FlowControlError | H2Grpc::ProtocolError
           # Client disconnected or protocol error
         ensure
+          inbound_streams.each_value(&.release)
+          inbound_streams.clear
+          H2Grpc::BufferPool.checkin(frame_scratch) if frame_scratch
+          H2Grpc::BufferPool.checkin(pending_hdr_buf) if pending_hdr_buf
           writer.try(&.close)
           active_mutex.synchronize do
             active_cancels.each_value { |tok| tok.cancel("Connection closed") }
@@ -643,6 +762,7 @@ module Querious
 
         if end_stream
           if st = inbound_streams.delete(stream_id)
+            st.decoder.close
             spawn_rpc(writer, stream_id, st.path, st.headers, st.messages, active_mutex, active_cancels)
           end
         end
@@ -656,11 +776,7 @@ module Querious
       ) : Nil
         @exec_ctx.spawn do
           begin
-            resp_hdrs = H2Grpc::Hpack.encode_headers([
-              {":status", "200"},
-              {"content-type", "application/grpc"},
-            ])
-            writer.write_headers(stream_id, resp_hdrs, end_stream: false)
+            writer.write_headers(stream_id, ERROR_RESP_HEADERS_BYTES, end_stream: false)
             send_trailers(writer, stream_id, status, message)
           rescue IO::Error | Error
           ensure
@@ -674,7 +790,7 @@ module Querious
         stream_id : UInt32,
         path : String,
         headers : Hash(String, String),
-        req_messages : Array(Bytes),
+        req_messages : Array(H2Grpc::PooledMessage),
         active_mutex : Mutex,
         active_cancels : Hash(UInt32, CancellationToken),
       ) : Nil
@@ -687,7 +803,7 @@ module Querious
                           !req_messages.empty? &&
                           (svc = @service).is_a?(FastInlineDoGetService) &&
                           active_mutex.synchronize { active_cancels.empty? }
-                      svc.fast_inline_bounded_ticket?(req_messages[0])
+                      svc.fast_inline_bounded_ticket?(req_messages[0].bytes)
                     else
                       false
                     end
@@ -699,6 +815,7 @@ module Querious
           rescue IO::Error | OpenSSL::SSL::Error
             # Connection closed mid-RPC
           ensure
+            req_messages.each(&.release)
             writer.finish_stream(stream_id)
           end
           return
@@ -713,6 +830,7 @@ module Querious
           rescue IO::Error | OpenSSL::SSL::Error
             # Connection closed mid-RPC
           ensure
+            req_messages.each(&.release)
             active_mutex.synchronize { active_cancels.delete(stream_id) }
             writer.finish_stream(stream_id)
           end
@@ -750,7 +868,7 @@ module Querious
         stream_id : UInt32,
         path : String,
         headers : Hash(String, String),
-        req_messages : Array(Bytes),
+        req_messages : Array(H2Grpc::PooledMessage),
         cancel : CancellationToken,
       ) : Nil
         authorized, auth_ctx = authenticate(headers)
@@ -783,7 +901,7 @@ module Querious
               headers_sent = true
               # Return empty response stream + grpc-status: 0
             when PATH_GET_FLIGHT_INFO
-              desc = FlightDescriptor.from_proto(req_messages[0])
+              desc = FlightDescriptor.from_proto(req_messages[0].bytes)
               info = @service.get_flight_info(desc)
               unless cancel.cancelled?
                 writer.write_unary_grpc_response(
@@ -794,13 +912,13 @@ module Querious
             when PATH_LIST_FLIGHTS
               writer.write_headers(stream_id, resp_hdrs_bytes, end_stream: false)
               headers_sent = true
-              criteria = req_messages.empty? ? Criteria.new : Criteria.from_proto(req_messages[0])
+              criteria = req_messages.empty? ? Criteria.new : Criteria.from_proto(req_messages[0].bytes)
               @service.list_flights(criteria).each do |info|
                 break if cancel.cancelled?
                 writer.write_grpc_message(stream_id, info.to_proto, compression: resp_comp)
               end
             when PATH_DO_GET
-              ticket = Ticket.from_proto(req_messages[0])
+              ticket = Ticket.from_proto(req_messages[0].bytes)
               stream = @service.do_get(ticket)
               begin
                 schema_hdr = if stream.is_a?(CachedFlightSchemaStream)
@@ -808,48 +926,52 @@ module Querious
                              else
                                WireCodec.encode_flight_schema_header(stream.schema)
                              end
-                schema_fd_proto = FlightData.new(data_header: schema_hdr).to_proto
 
                 if stream.is_a?(CachedFlightSchemaStream) && stream.bounded_flight_stream? &&
                    writer.peer_initial_window >= 65_535
-                  # Fast path for bounded prepared statements: coalesce HEADERS + schema +
-                  # batch(es) + OK trailers into a single flushed TCP write!
-                  protos = [schema_fd_proto]
-                  stream.each_batch do |batch|
-                    begin
-                      break if cancel.cancelled?
-                      header, body = WireCodec.encode_flight_batch(batch, @pool)
-                      protos << FlightData.new(data_header: header, data_body: body).to_proto
-                    ensure
-                      batch.release
+                  # Fast path for bounded prepared statements: encode batches into pooled
+                  # off-GC buffers and coalesce HEADERS + schema + batch(es) + OK trailers
+                  # into a single flushed TCP write with zero `FlightData#to_proto` GC churn!
+                  owned_bufs = [] of H2Grpc::NativeByteBuffer
+                  messages = [{schema_hdr, Bytes.empty}]
+                  begin
+                    stream.each_batch do |batch|
+                      begin
+                        break if cancel.cancelled?
+                        nbuf = H2Grpc::BufferPool.checkout
+                        owned_bufs << nbuf
+                        header, body = WireCodec.encode_flight_batch_into(nbuf, batch, @pool)
+                        messages << {header, body}
+                      ensure
+                        batch.release
+                      end
                     end
-                  end
-                  unless cancel.cancelled?
-                    writer.write_multi_grpc_response(
-                      stream_id, resp_hdrs_bytes, protos, OK_TRAILERS_BYTES, compression: resp_comp
-                    )
-                    headers_sent = true
+                    unless cancel.cancelled?
+                      writer.write_multi_flight_data_response(
+                        stream_id, resp_hdrs_bytes, messages, OK_TRAILERS_BYTES, compression: resp_comp
+                      )
+                      headers_sent = true
+                    end
+                  ensure
+                    owned_bufs.each { |b| H2Grpc::BufferPool.checkin(b) }
                   end
                   return
                 end
 
-                writer.write_headers_and_grpc_message(
-                  stream_id, resp_hdrs_bytes, schema_fd_proto, end_stream: false, compression: resp_comp
+                writer.write_headers_and_flight_data_message(
+                  stream_id, resp_hdrs_bytes, schema_hdr, Bytes.empty, end_stream: false, compression: resp_comp
                 )
                 headers_sent = true
-                stream.each_batch do |batch|
-                  begin
-                    if cancel.cancelled?
-                      break
+                # Reuse one checked-out off-GC buffer across all streamed batches in this DoGet
+                H2Grpc::BufferPool.with_buffer do |batch_buf|
+                  stream.each_batch do |batch|
+                    begin
+                      break if cancel.cancelled?
+                      header, body = WireCodec.encode_flight_batch_into(batch_buf, batch, @pool)
+                      writer.write_flight_data_message(stream_id, header, body, compression: resp_comp)
+                    ensure
+                      batch.release
                     end
-                    header, body = WireCodec.encode_flight_batch(batch, @pool)
-                    writer.write_grpc_message(
-                      stream_id,
-                      FlightData.new(data_header: header, data_body: body).to_proto,
-                      compression: resp_comp
-                    )
-                  ensure
-                    batch.release
                   end
                 end
               ensure
@@ -857,19 +979,19 @@ module Querious
               end
             when PATH_DO_PUT
               raise Error.new("DoPut requires at least a schema FlightData message") if req_messages.empty?
-              first = FlightData.from_proto(req_messages[0])
+              first = FlightData.from_proto(req_messages[0].bytes)
               desc = first.descriptor || FlightDescriptor.new
               schema = WireCodec.decode_schema(first.data_header)
               batches = [] of Columnar::RecordBatch
               begin
                 (1...req_messages.size).each do |i|
-                  fd = FlightData.from_proto(req_messages[i])
-                  next if fd.data_header.empty? && fd.data_body.empty?
-                  if !fd.data_header.empty?
-                    hdr_type = ArrowIpc.message_header_type(fd.data_header)
+                  fd_hdr, fd_body = WireCodec.parse_flight_data_slices(req_messages[i].bytes)
+                  next if fd_hdr.empty? && fd_body.empty?
+                  if !fd_hdr.empty?
+                    hdr_type = ArrowIpc.message_header_type(fd_hdr)
                     next unless hdr_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
                   end
-                  batches << WireCodec.decode_flight_batch(fd.data_header, fd.data_body, schema, @pool)
+                  batches << WireCodec.decode_flight_batch(fd_hdr, fd_body, schema, @pool)
                 end
                 res = @service.do_put(desc, schema, batches)
                 unless cancel.cancelled?
@@ -885,7 +1007,7 @@ module Querious
             when PATH_DO_ACTION
               writer.write_headers(stream_id, resp_hdrs_bytes, end_stream: false)
               headers_sent = true
-              action = Action.from_proto(req_messages[0])
+              action = Action.from_proto(req_messages[0].bytes)
               @service.do_action(action).each do |res|
                 break if cancel.cancelled?
                 writer.write_grpc_message(stream_id, res.to_proto, compression: resp_comp)
@@ -919,8 +1041,9 @@ module Querious
       ) : Nil
         hdrs = [{"grpc-status", status}]
         hdrs << {"grpc-message", message} unless message.empty?
-        encoded = H2Grpc::Hpack.encode_headers(hdrs)
-        writer.write_headers(stream_id, encoded, end_stream: true)
+        H2Grpc::Hpack.with_encoded_headers(hdrs) do |encoded|
+          writer.write_headers(stream_id, encoded, end_stream: true)
+        end
       end
     end
 
@@ -939,7 +1062,7 @@ module Querious
         end
       end
 
-      private alias StreamEvent = Bytes | StreamTrailer | Exception
+      private alias StreamEvent = H2Grpc::PooledMessage | StreamTrailer | Exception
 
       private class StreamReceiver
         getter decoder : H2Grpc::GrpcMessageDecoder
@@ -948,6 +1071,7 @@ module Querious
         property on_window_update : Proc(UInt32, Nil)? = nil
 
         @mutex = Mutex.new
+        @decoder_mutex = Mutex.new
         @queue = Deque({StreamEvent, UInt32}).new
         @notify = Channel(Nil).new(1)
         @closed = false
@@ -975,83 +1099,111 @@ module Querious
         end
 
         def send_event(ev : StreamEvent, wire_bytes : UInt32 = 0_u32) : Bool
-          @mutex.synchronize do
+          accepted = @mutex.synchronize do
             return false if @closed
             @queue << {ev, wire_bytes}
             signal_locked
             true
           end
+          if !accepted && ev.is_a?(H2Grpc::PooledMessage)
+            ev.release
+          end
+          accepted
         end
 
-        # Decodes DATA frame payload and enqueues any completed messages without
-        # ever blocking the HTTP/2 reader fiber. Per-stream WINDOW_UPDATE is held
-        # back until the consumer drains queued messages via `#receive?`, except
-        # when the queue is empty and a single multi-frame gRPC message is still
-        # accumulating past the flow-control threshold.
+        # Decodes DATA frame payload into owned off-GC `PooledMessage`s and enqueues
+        # any completed messages without ever blocking the HTTP/2 reader fiber.
         def push_data_frame(raw_frame_len : UInt32, data : Bytes, end_stream : Bool) : Bool
-          first_msg : Bytes? = nil
-          extra_msgs : Array(Bytes)? = nil
-          unless data.empty?
-            @decoder.push_and_each_message(data) do |m|
-              if first_msg.nil?
-                first_msg = m
-              else
-                arr = extra_msgs
-                unless arr
-                  arr = [first_msg.not_nil!]
-                  extra_msgs = arr
+          first_msg : H2Grpc::PooledMessage? = nil
+          extra_msgs : Array(H2Grpc::PooledMessage)? = nil
+          begin
+            unless data.empty?
+              @decoder_mutex.synchronize do
+                @decoder.push_and_each_pooled_message(data) do |m|
+                  if first_msg.nil?
+                    first_msg = m
+                  else
+                    arr = extra_msgs
+                    unless arr
+                      arr = [first_msg.not_nil!]
+                      extra_msgs = arr
+                    end
+                    arr << m
+                  end
                 end
-                arr << m
+                @decoder.close if end_stream
               end
+            else
+              @decoder_mutex.synchronize { @decoder.close } if end_stream
             end
+          rescue ex
+            if arr = extra_msgs
+              arr.each(&.release)
+            elsif fm = first_msg
+              fm.release
+            end
+            @decoder_mutex.synchronize { @decoder.close }
+            raise ex
           end
 
           window_inc = 0_u32
           ok = @mutex.synchronize do
-            return false if @closed
+            if @closed
+              false
+            else
+              if raw_frame_len > 0_u32
+                @pending_partial_bytes &+= raw_frame_len
+              end
 
-            if raw_frame_len > 0_u32
-              @pending_partial_bytes &+= raw_frame_len
+              if arr = extra_msgs
+                total_wire = @pending_partial_bytes
+                @pending_partial_bytes = 0_u32
+                per_msg = total_wire // arr.size.to_u32
+                rem = total_wire % arr.size.to_u32
+                arr.each_with_index do |m, idx|
+                  w = idx == arr.size - 1 ? (per_msg + rem) : per_msg
+                  @queue << {m.as(StreamEvent), w}
+                end
+                signal_locked
+              elsif fm = first_msg
+                total_wire = @pending_partial_bytes
+                @pending_partial_bytes = 0_u32
+                @queue << {fm.as(StreamEvent), total_wire}
+                signal_locked
+              end
+
+              if end_stream
+                @closed = true
+                @pending_partial_bytes = 0_u32
+                @consumed_unacked_bytes = 0_u32
+                if st = @grpc_status
+                  @queue << {StreamTrailer.new(st, @grpc_message).as(StreamEvent), 0_u32}
+                end
+                signal_locked
+              elsif @queue.empty? && (@consumed_unacked_bytes + @pending_partial_bytes) >= @window_threshold
+                window_inc = @consumed_unacked_bytes + @pending_partial_bytes
+                @consumed_unacked_bytes = 0_u32
+                @pending_partial_bytes = 0_u32
+              end
+
+              true
             end
+          end
 
+          unless ok
             if arr = extra_msgs
-              total_wire = @pending_partial_bytes
-              @pending_partial_bytes = 0_u32
-              per_msg = total_wire // arr.size.to_u32
-              rem = total_wire % arr.size.to_u32
-              arr.each_with_index do |m, idx|
-                w = idx == arr.size - 1 ? (per_msg + rem) : per_msg
-                @queue << {m.as(StreamEvent), w}
-              end
-              signal_locked
+              arr.each(&.release)
             elsif fm = first_msg
-              total_wire = @pending_partial_bytes
-              @pending_partial_bytes = 0_u32
-              @queue << {fm.as(StreamEvent), total_wire}
-              signal_locked
+              fm.release
             end
-
-            if end_stream
-              @closed = true
-              @pending_partial_bytes = 0_u32
-              @consumed_unacked_bytes = 0_u32
-              if st = @grpc_status
-                @queue << {StreamTrailer.new(st, @grpc_message).as(StreamEvent), 0_u32}
-              end
-              signal_locked
-            elsif @queue.empty? && (@consumed_unacked_bytes + @pending_partial_bytes) >= @window_threshold
-              window_inc = @consumed_unacked_bytes + @pending_partial_bytes
-              @consumed_unacked_bytes = 0_u32
-              @pending_partial_bytes = 0_u32
-            end
-
-            true
+            @decoder_mutex.synchronize { @decoder.close }
+            return false
           end
 
           if window_inc > 0_u32
             @on_window_update.try(&.call(window_inc))
           end
-          ok
+          true
         end
 
         def receive?(timeout : Time::Span? = nil) : StreamEvent?
@@ -1110,6 +1262,7 @@ module Querious
         end
 
         def finish(status : String? = nil, message : String? = nil) : Nil
+          @decoder_mutex.synchronize { @decoder.close }
           @mutex.synchronize do
             return if @closed
             @closed = true
@@ -1125,6 +1278,7 @@ module Querious
         end
 
         def fail(ex : Exception) : Nil
+          @decoder_mutex.synchronize { @decoder.close }
           @mutex.synchronize do
             return if @closed
             @closed = true
@@ -1136,13 +1290,21 @@ module Querious
         end
 
         def cancel_and_drain : Nil
+          drained : Array(H2Grpc::PooledMessage)? = nil
           @mutex.synchronize do
             @closed = true
-            @queue.clear
+            while item = @queue.shift?
+              if (ev = item[0]).is_a?(H2Grpc::PooledMessage)
+                list = drained ||= [] of H2Grpc::PooledMessage
+                list << ev
+              end
+            end
             @pending_partial_bytes = 0_u32
             @consumed_unacked_bytes = 0_u32
             signal_locked
           end
+          drained.try(&.each(&.release))
+          @decoder_mutex.synchronize { @decoder.close }
         end
 
         private def signal_locked : Nil
@@ -1348,13 +1510,17 @@ module Querious
           raise ex
         end
         case first_event
-        when Bytes
-          schema = if ks = known_schema
-                     ks
-                   else
-                     first = FlightData.from_proto(first_event)
-                     WireCodec.decode_schema(first.data_header)
-                   end
+        when H2Grpc::PooledMessage
+          schema = begin
+            if ks = known_schema
+              ks
+            else
+              schema_hdr, _ = WireCodec.parse_flight_data_slices(first_event.bytes)
+              WireCodec.decode_schema(schema_hdr)
+            end
+          ensure
+            first_event.release
+          end
           StreamingFlightClientStream.new(schema, receiver, sid, self, pool, on_close)
         when StreamTrailer
           cleanup_stream(sid, receiver)
@@ -1390,17 +1556,20 @@ module Querious
           )
           @writer.write_grpc_message(sid, schema_fd.to_proto, end_stream: false, compression: @compression)
 
-          stream.each_batch do |batch|
-            begin
-              header, body = WireCodec.encode_flight_batch(batch, pool)
-              @writer.write_grpc_message(
-                sid,
-                FlightData.new(data_header: header, data_body: body).to_proto,
-                end_stream: false,
-                compression: @compression
-              )
-            ensure
-              batch.release
+          H2Grpc::BufferPool.with_buffer do |batch_buf|
+            stream.each_batch do |batch|
+              begin
+                header, body = WireCodec.encode_flight_batch_into(batch_buf, batch, pool)
+                @writer.write_flight_data_message(
+                  sid,
+                  header,
+                  body,
+                  end_stream: false,
+                  compression: @compression
+                )
+              ensure
+                batch.release
+              end
             end
           end
 
@@ -1615,8 +1784,12 @@ module Querious
         loop do
           ev = receiver.receive?(@read_timeout)
           case ev
-          when Bytes
-            responses << ev
+          when H2Grpc::PooledMessage
+            begin
+              responses << ev.to_gc_bytes
+            ensure
+              ev.release
+            end
           when StreamTrailer
             finish_stream_local(sid)
             unless ev.status == "0"
@@ -1637,14 +1810,15 @@ module Querious
         spawn(name: "flight-client-reader") do
           pending_hdr_stream : UInt32? = nil
           pending_hdr_end_stream = false
-          pending_hdr_buf = IO::Memory.new
+          frame_scratch = H2Grpc::BufferPool.checkout(65_536)
+          pending_hdr_buf = H2Grpc::BufferPool.checkout(1024)
           conn_unacked_rx = 0_u32
           conn_window_threshold = Math.max(1_u32, @initial_window // 2_u32)
 
           begin
             loop do
               break if @closed.get
-              frame = H2Grpc.read_frame(@io, max_frame_size: @max_frame_size.to_i32)
+              frame = H2Grpc.read_frame_into(@io, frame_scratch, max_frame_size: @max_frame_size.to_i32)
               break unless frame
 
               case frame.type
@@ -1727,6 +1901,9 @@ module Querious
             @closed.set(true)
             @writer.close
             fail_all_streams(ex)
+          ensure
+            H2Grpc::BufferPool.checkin(frame_scratch)
+            H2Grpc::BufferPool.checkin(pending_hdr_buf)
           end
         end
       end
@@ -1809,14 +1986,18 @@ module Querious
               raise ex
             end
             case ev
-            when Bytes
-              fd = FlightData.from_proto(ev)
-              next if fd.data_header.empty? && fd.data_body.empty?
-              if !fd.data_header.empty?
-                hdr_type = ArrowIpc.message_header_type(fd.data_header)
-                next unless hdr_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+            when H2Grpc::PooledMessage
+              begin
+                fd_hdr, fd_body = WireCodec.parse_flight_data_slices(ev.bytes)
+                next if fd_hdr.empty? && fd_body.empty?
+                if !fd_hdr.empty?
+                  hdr_type = ArrowIpc.message_header_type(fd_hdr)
+                  next unless hdr_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+                end
+                return WireCodec.decode_flight_batch(fd_hdr, fd_body, @schema, @pool)
+              ensure
+                ev.release
               end
-              return WireCodec.decode_flight_batch(fd.data_header, fd.data_body, @schema, @pool)
             when StreamTrailer
               @finished = true
               @client.finish_stream_local(@stream_id)
