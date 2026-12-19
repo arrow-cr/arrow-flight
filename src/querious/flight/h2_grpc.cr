@@ -722,6 +722,42 @@ module Querious
           Decoder.new.decode(bytes)
         end
 
+        # Interns hot gRPC/Flight HPACK header names & values before allocating a `String`.
+        private def intern_hpack_slice(ptr : Pointer(UInt8), len : Int32) : String?
+          case len
+          when 1
+            return "0" if ptr[0] == '0'.ord.to_u8
+          when 2
+            return "te" if ptr[0] == 't'.ord.to_u8 && ptr[1] == 'e'.ord.to_u8
+          when 5
+            s = Slice.new(ptr, 5)
+            return ":path" if s == ":path".to_slice
+          when 8
+            s = Slice.new(ptr, 8)
+            return "trailers" if s == "trailers".to_slice
+            return "identity" if s == "identity".to_slice
+          when 11
+            s = Slice.new(ptr, 11)
+            return "grpc-status" if s == "grpc-status".to_slice
+          when 13
+            s = Slice.new(ptr, 13)
+            return "grpc-encoding" if s == "grpc-encoding".to_slice
+          when 16
+            s = Slice.new(ptr, 16)
+            return "application/grpc" if s == "application/grpc".to_slice
+          when 42
+            s = Slice.new(ptr, 42)
+            return "/arrow.flight.protocol.FlightService/DoGet" if s == "/arrow.flight.protocol.FlightService/DoGet".to_slice
+          when 46
+            s = Slice.new(ptr, 46)
+            return "/arrow.flight.protocol.FlightService/Handshake" if s == "/arrow.flight.protocol.FlightService/Handshake".to_slice
+          when 50
+            s = Slice.new(ptr, 50)
+            return "/arrow.flight.protocol.FlightService/GetFlightInfo" if s == "/arrow.flight.protocol.FlightService/GetFlightInfo".to_slice
+          end
+          nil
+        end
+
         def read_hpack_string_ptr(ptr : Pointer(UInt8), pos : Int32, total : Int32) : {String, Int32}
           raise Error.new("Unexpected EOF in HPACK string") if pos >= total
           first = ptr[pos]
@@ -732,8 +768,8 @@ module Querious
           raise Error.new("Unexpected EOF in HPACK string") if pos + len > total
           str = if huffman
                   Huffman.decode(Slice.new(ptr + pos, len))
-                elsif len == 1 && ptr[pos] == '0'.ord.to_u8
-                  "0"
+                elsif interned = intern_hpack_slice(ptr + pos, len)
+                  interned
                 else
                   String.new(ptr + pos, len)
                 end
@@ -938,6 +974,33 @@ module Querious
         Frame.new(type, flags, sid, payload)
       end
 
+      # Zero-allocation frame reader for connection loops that process frames synchronously:
+      # reuses `scratch` when `len <= scratch.size`, allocating only for larger payloads.
+      def self.read_frame_into(io : IO, scratch : Bytes, max_frame_size : Int32 = MAX_MAX_FRAME_SIZE.to_i32) : Frame?
+        hdr = uninitialized UInt8[9]
+        n = io.read(hdr.to_slice)
+        return nil if n == 0
+        io.read_fully(hdr.to_slice[n..]) if n < 9
+
+        len = (hdr[0].to_i32 << 16) | (hdr[1].to_i32 << 8) | hdr[2].to_i32
+        if len > max_frame_size
+          raise FrameSizeError.new("HTTP/2 frame length #{len} exceeds SETTINGS_MAX_FRAME_SIZE (#{max_frame_size})")
+        end
+        type = hdr[3]
+        flags = hdr[4]
+        sid = ((hdr[5].to_u32 & 0x7F_u32) << 24) | (hdr[6].to_u32 << 16) | (hdr[7].to_u32 << 8) | hdr[8].to_u32
+
+        payload = if len == 0
+                    Bytes.empty
+                  elsif len <= scratch.size
+                    scratch[0, len]
+                  else
+                    Bytes.new(len)
+                  end
+        io.read_fully(payload) if len > 0
+        Frame.new(type, flags, sid, payload)
+      end
+
       def self.write_settings(
         io : IO,
         initial_window : UInt32 = DEFAULT_LOCAL_WINDOW,
@@ -968,8 +1031,8 @@ module Querious
 
       def self.write_window_update(io : IO, stream_id : UInt32, increment : UInt32) : Nil
         return if increment == 0_u32
-        buf = IO::Memory.new(4)
-        buf.write_bytes(increment & 0x7FFF_FFFF_u32, IO::ByteFormat::BigEndian)
+        buf = uninitialized UInt8[4]
+        IO::ByteFormat::BigEndian.encode(increment & 0x7FFF_FFFF_u32, buf.to_slice)
         write_frame(io, FRAME_WINDOW_UPDATE, 0_u8, stream_id, buf.to_slice)
       end
 
@@ -982,8 +1045,8 @@ module Querious
       end
 
       def self.write_rst_stream(io : IO, stream_id : UInt32, error_code : UInt32 = ERR_CANCEL) : Nil
-        buf = IO::Memory.new(4)
-        buf.write_bytes(error_code, IO::ByteFormat::BigEndian)
+        buf = uninitialized UInt8[4]
+        IO::ByteFormat::BigEndian.encode(error_code, buf.to_slice)
         write_frame(io, FRAME_RST_STREAM, 0_u8, stream_id, buf.to_slice)
       end
 
