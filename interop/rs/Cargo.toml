@@ -1,0 +1,15 @@
+[package]
+name = "querious_flight_interop"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+arrow-array = "58"
+arrow-flight = "58"
+arrow-ipc = "58"
+arrow-schema = "58"
+bytes = "1"
+futures = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+tokio-stream = { version = "0.1", features = ["net"] }
+tonic = "0.14"

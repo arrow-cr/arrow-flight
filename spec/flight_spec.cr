@@ -26,10 +26,13 @@ describe "Querious Arrow Flight HTTP/2 gRPC Server & Client" do
 
         client = Querious::Flight::FlightClient.connect("127.0.0.1", server.port)
         begin
-          # 1. ListFlights
+          # 1. ListFlights & GetSchema
           flights = client.list_flights
           flights.size.should eq(1)
           flights[0].descriptor.path.should eq(["sales"])
+
+          schema_res = client.get_schema(Querious::Flight::FlightDescriptor.for_path(["sales"]))
+          Querious::Flight::WireCodec.decode_schema(schema_res.schema).column_names.should eq(["region", "amount"])
 
           # 2. GetFlightInfo + DoGet for a SQL aggregation query
           sql = "SELECT region, SUM(amount) AS total, COUNT(*) AS cnt FROM sales GROUP BY region ORDER BY total DESC"

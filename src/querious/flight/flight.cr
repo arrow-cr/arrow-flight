@@ -9,6 +9,7 @@ module Querious
     # Official Apache Arrow Flight gRPC method paths.
     PATH_HANDSHAKE       = "/arrow.flight.protocol.FlightService/Handshake"
     PATH_GET_FLIGHT_INFO = "/arrow.flight.protocol.FlightService/GetFlightInfo"
+    PATH_GET_SCHEMA      = "/arrow.flight.protocol.FlightService/GetSchema"
     PATH_LIST_FLIGHTS    = "/arrow.flight.protocol.FlightService/ListFlights"
     PATH_DO_GET          = "/arrow.flight.protocol.FlightService/DoGet"
     PATH_DO_PUT          = "/arrow.flight.protocol.FlightService/DoPut"
@@ -284,6 +285,10 @@ module Querious
         batches : Array(Columnar::RecordBatch),
       ) : PutResult
       abstract def do_action(action : Action) : Array(ActionResult)
+
+      def get_schema(descriptor : FlightDescriptor) : SchemaResult
+        SchemaResult.new(get_flight_info(descriptor).schema_bytes)
+      end
     end
 
     # Exposes any `Querious::Session` as an Arrow Flight SQL/Query service.
@@ -797,7 +802,7 @@ module Querious
         # Fast inline execution for non-blocking unary GetFlightInfo or fast bounded
         # prepared DoGet when peer flow-control window is large and no competing RPCs
         # are active, eliminating per-RPC fiber spawn + cross-thread scheduling overhead.
-        inline_ok = if path == PATH_GET_FLIGHT_INFO && writer.peer_initial_window >= 4096
+        inline_ok = if (path == PATH_GET_FLIGHT_INFO || path == PATH_GET_SCHEMA) && writer.peer_initial_window >= 4096
                       true
                     elsif path == PATH_DO_GET && writer.peer_initial_window >= 65_535 &&
                           !req_messages.empty? &&
@@ -906,6 +911,15 @@ module Querious
               unless cancel.cancelled?
                 writer.write_unary_grpc_response(
                   stream_id, resp_hdrs_bytes, info.to_proto, OK_TRAILERS_BYTES, compression: resp_comp
+                )
+              end
+              return
+            when PATH_GET_SCHEMA
+              desc = FlightDescriptor.from_proto(req_messages[0].bytes)
+              schema_res = @service.get_schema(desc)
+              unless cancel.cancelled?
+                writer.write_unary_grpc_response(
+                  stream_id, resp_hdrs_bytes, schema_res.to_proto, OK_TRAILERS_BYTES, compression: resp_comp
                 )
               end
               return
@@ -1432,7 +1446,7 @@ module Querious
           sock.sync = false
           sock.buffer_size = 65_536
         end
-        [PATH_HANDSHAKE, PATH_GET_FLIGHT_INFO, PATH_LIST_FLIGHTS, PATH_DO_GET, PATH_DO_PUT, PATH_DO_ACTION].each do |p|
+        [PATH_HANDSHAKE, PATH_GET_FLIGHT_INFO, PATH_GET_SCHEMA, PATH_LIST_FLIGHTS, PATH_DO_GET, PATH_DO_PUT, PATH_DO_ACTION].each do |p|
           @cached_req_headers[p] = H2Grpc::Hpack.encode_headers(build_request_headers(p, nil))
         end
         @max_frame_size = @max_frame_size.clamp(H2Grpc::MIN_MAX_FRAME_SIZE, H2Grpc::MAX_MAX_FRAME_SIZE)
@@ -1458,6 +1472,14 @@ module Querious
       ) : FlightInfo
         msgs = unary_or_server_stream(PATH_GET_FLIGHT_INFO, [descriptor.to_proto], headers)
         FlightInfo.from_proto(msgs[0])
+      end
+
+      def get_schema(
+        descriptor : FlightDescriptor,
+        headers : Hash(String, String)? = nil,
+      ) : SchemaResult
+        msgs = unary_or_server_stream(PATH_GET_SCHEMA, [descriptor.to_proto], headers)
+        SchemaResult.from_proto(msgs[0])
       end
 
       def list_flights(
