@@ -1,22 +1,24 @@
-name: querious-flight
+name: arrow-flight
 version: 0.1.0
 
 authors:
   - Stephen Belanger
 
 description: |
-  Pure-Crystal HTTP/2 (h2c) gRPC Apache Arrow Flight server and client for Querious.
+  Pure-Crystal Apache Arrow Flight RPC server, multiplexed streaming client,
+  connection pool, RFC 7540 HTTP/2 + HPACK + gRPC framing, and Flight.proto
+  Protobuf wire codec (`Arrow::Flight`).
+
+dependencies:
+  arrow-ipc:
+    github: arrow-cr/arrow-ipc
+    branch: main
+  arrow-array:
+    github: arrow-cr/arrow-array
+    branch: main
+  arrow-select:
+    github: arrow-cr/arrow-select
+    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT
-
-dependencies:
-  querious-arrow-ipc:
-    github: querious-cr/arrow-ipc
-    branch: main
-  querious-engine:
-    github: querious-cr/engine
-    branch: main
-  querious-proto:
-    github: querious-cr/proto
-    branch: main

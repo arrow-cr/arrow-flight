@@ -1,8 +1,8 @@
 require "spec"
-require "../src/querious-flight"
+require "../src/arrow-flight"
 
-def with_checked_pool(limit_bytes : Int64? = nil, &block : Querious::Columnar::MemoryPool ->)
-  pool = Querious::Columnar::MemoryPool.new(limit_bytes: limit_bytes)
+def with_checked_pool(limit_bytes : Int64? = nil, &block : Arrow::MemoryPool ->)
+  pool = Arrow::MemoryPool.new(limit_bytes: limit_bytes)
   begin
     yield pool
     pool.used_bytes.should eq(0_i64)

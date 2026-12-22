@@ -1,10 +1,11 @@
 require "openssl"
-require "querious-proto"
+require "sync"
+require "arrow-array"
+require "arrow-ipc"
+require "./protobuf"
 require "./h2_grpc"
-require "querious-engine"
-require "querious-arrow-ipc"
 
-module Querious
+module Arrow
   module Flight
     # Official Apache Arrow Flight gRPC method paths.
     PATH_HANDSHAKE       = "/arrow.flight.protocol.FlightService/Handshake"
@@ -42,7 +43,7 @@ module Querious
       getter auth : AuthContext?
       getter cancellation : CancellationToken
 
-      @@mutex = Mutex.new
+      @@mutex = Sync::RWLock.new
       @@by_fiber = {} of UInt64 => RequestContext
 
       def initialize(
@@ -58,12 +59,12 @@ module Querious
 
       def self.current : RequestContext?
         fid = Fiber.current.object_id
-        @@mutex.synchronize { @@by_fiber[fid]? }
+        @@mutex.read { @@by_fiber[fid]? }
       end
 
       def self.with_current(ctx : RequestContext, &)
         fid = Fiber.current.object_id
-        prev = @@mutex.synchronize do
+        prev = @@mutex.write do
           old = @@by_fiber[fid]?
           @@by_fiber[fid] = ctx
           old
@@ -71,7 +72,7 @@ module Querious
         begin
           yield
         ensure
-          @@mutex.synchronize do
+          @@mutex.write do
             if prev
               @@by_fiber[fid] = prev
             else
@@ -82,13 +83,10 @@ module Querious
       end
     end
 
-    # Helper converting Querious schemas and batches to/from official Apache
-    # Arrow Flight IPC v5 Flatbuffers wire payloads, with backward-compatible
-    # auto-detection fallback for legacy QIPC / `ColumnarSpillCodec` peers.
+    # Helper converting Arrow schemas and batches to/from official Apache
+    # Arrow Flight IPC v5 Flatbuffers wire payloads.
     module WireCodec
       extend self
-
-      QIPC_MAGIC = IOFormat::IpcCodec::FILE_MAGIC # 0x51495043 ("QIPC")
 
       # Encodes `schema` as an encapsulated Apache Arrow IPC v5 Schema message:
       # `[0xFF, 0xFF, 0xFF, 0xFF]` + `uint32_le(padded_len)` + 8-byte-aligned
@@ -97,62 +95,56 @@ module Querious
       # Used for `FlightInfo.schema`, `ActionCreatePreparedStatementResult`
       # (`dataset_schema` / `parameter_schema`), and `CommandGetTables`
       # `table_schema` column values.
-      def encode_schema(schema : Columnar::Schema) : Bytes
-        ArrowIpc.encode_schema_message(schema)
+      def encode_schema(schema : Arrow::Schema) : Bytes
+        Arrow::IPC.encode_schema_message(schema)
       end
 
       # Encodes `schema` as a raw Flatbuffer `Message(Schema)` (without
       # continuation marker or length prefix) for `FlightData.data_header`.
-      def encode_flight_schema_header(schema : Columnar::Schema) : Bytes
-        ArrowIpc.encode_schema_flatbuffer(schema)
+      def encode_flight_schema_header(schema : Arrow::Schema) : Bytes
+        Arrow::IPC.encode_schema_flatbuffer(schema)
       end
 
-      # Decodes a schema from any supported wire format:
+      # Decodes a schema from any supported Arrow IPC wire format:
       # - Standard Arrow IPC v5 encapsulated Schema (`0xFFFFFFFF` + len + FB)
       # - Legacy Arrow IPC v4 encapsulated Schema (`len` + FB)
       # - Raw Flatbuffer `Message(Schema)` (`FlightData.data_header`)
-      # - Legacy Querious `QIPC` schema payload
-      def decode_schema(bytes : Bytes) : Columnar::Schema
-        if bytes.size >= 4 && IO::ByteFormat::LittleEndian.decode(UInt32, bytes[0, 4]) == QIPC_MAGIC
-          return IOFormat::IpcCodec.read_schema(IO::Memory.new(bytes, writable: false))
-        end
-        ArrowIpc.decode_schema_message(bytes)
+      def decode_schema(bytes : Bytes) : Arrow::Schema
+        Arrow::IPC.decode_schema_message(bytes)
       end
 
       # Encodes `batch` into `{data_header, data_body}` for a standard Apache
       # Arrow Flight `FlightData` message:
       # - `data_header`: raw Flatbuffer `Message(RecordBatch)` (`bodyLength == data_body.size`)
       # - `data_body`: concatenated 8-byte-aligned Arrow IPC buffers
-      def encode_flight_batch(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : {Bytes, Bytes}
-        ArrowIpc.encode_record_batch_parts(batch, pool)
+      def encode_flight_batch(batch : Arrow::RecordBatch, pool : Arrow::MemoryPool) : {Bytes, Bytes}
+        Arrow::IPC.encode_record_batch_parts(batch, pool)
       end
 
-      # Decodes a `RecordBatch` from `FlightData.{data_header, data_body}`:
-      # - If `header` is non-empty, decodes standard Apache Arrow IPC `RecordBatch`
-      # - Otherwise falls back to legacy `ColumnarSpillCodec` payload in `body`
+      # Decodes a `RecordBatch` from `FlightData.{data_header, data_body}`.
       def decode_flight_batch(
         header : Bytes,
         body : Bytes,
-        schema : Columnar::Schema,
-        pool : Columnar::MemoryPool,
-      ) : Columnar::RecordBatch
-        unless header.empty?
-          return ArrowIpc.decode_record_batch_parts(header, body, schema, pool)
+        schema : Arrow::Schema,
+        pool : Arrow::MemoryPool,
+      ) : Arrow::RecordBatch
+        if header.empty?
+          raise Error.new("Empty FlightData RecordBatch header")
         end
-        decode_batch(body, schema, pool)
+        Arrow::IPC.decode_record_batch_parts(header, body, schema, pool)
       end
 
       # Encodes `batch` into `{data_header, data_body}` directly inside `buf`
-      # (off-GC `NativeByteBuffer`) via `ArrowIpc::WireCodec.write_record_batch`,
+      # (off-GC `NativeByteBuffer`) via `Arrow::IPC::WireCodec.write_record_batch`,
       # eliminating per-batch GC `Bytes.new` body allocations.
       # The returned slices alias `buf` and remain valid only while `buf` is owned.
       def encode_flight_batch_into(
         buf : H2Grpc::NativeByteBuffer,
-        batch : Columnar::RecordBatch,
-        pool : Columnar::MemoryPool,
+        batch : Arrow::RecordBatch,
+        pool : Arrow::MemoryPool,
       ) : {Bytes, Bytes}
         buf.clear
-        meta_total, body_len = ArrowIpc::WireCodec.write_record_batch(buf, batch, pool)
+        meta_total, body_len = Arrow::IPC::WireCodec.write_record_batch(buf, batch, pool)
         raw = buf.to_slice
         header = meta_total > 8 ? raw[8, meta_total - 8] : Bytes.empty
         body = body_len > 0_i64 ? raw[meta_total, body_len.to_i32] : Bytes.empty
@@ -162,8 +154,8 @@ module Querious
       # Encodes `batch` into a pooled off-GC buffer, yields `{data_header, data_body}`,
       # and returns the buffer to `H2Grpc::BufferPool` in `ensure`.
       def with_encoded_flight_batch(
-        batch : Columnar::RecordBatch,
-        pool : Columnar::MemoryPool,
+        batch : Arrow::RecordBatch,
+        pool : Arrow::MemoryPool,
         & : Bytes, Bytes -> T
       ) : T forall T
         H2Grpc::BufferPool.with_buffer do |buf|
@@ -239,24 +231,9 @@ module Querious
 
         {hdr, body}
       end
-
-      # Legacy single-buffer batch encoder kept for backward compatibility.
-      # Flight `DoGet`/`DoPut` should use `#encode_flight_batch`.
-      def encode_batch(batch : Columnar::RecordBatch, pool : Columnar::MemoryPool) : Bytes
-        H2Grpc::BufferPool.with_buffer do |buf|
-          ColumnarSpillCodec.write_batch(buf, batch, pool)
-          buf.to_gc_bytes
-        end
-      end
-
-      # Legacy single-buffer batch decoder kept for backward compatibility.
-      def decode_batch(bytes : Bytes, schema : Columnar::Schema, pool : Columnar::MemoryPool) : Columnar::RecordBatch
-        ColumnarSpillCodec.read_batch(IO::Memory.new(bytes, writable: false), schema, pool) ||
-          raise Error.new("Empty FlightData batch payload")
-      end
     end
 
-    # Optional mixin for `RecordBatchStream`s that carry a pre-encoded Arrow IPC
+    # Optional mixin for `Arrow::BatchStream`s that carry a pre-encoded Arrow IPC
     # raw Flatbuffer `Message(Schema)` header (`FlightData.data_header`) so
     # repeated prepared statement executions avoid re-encoding the schema.
     module CachedFlightSchemaStream
@@ -278,11 +255,11 @@ module Querious
     module FlightService
       abstract def get_flight_info(descriptor : FlightDescriptor) : FlightInfo
       abstract def list_flights(criteria : Criteria) : Array(FlightInfo)
-      abstract def do_get(ticket : Ticket) : RecordBatchStream
+      abstract def do_get(ticket : Ticket) : Arrow::BatchStream
       abstract def do_put(
         descriptor : FlightDescriptor,
-        schema : Columnar::Schema,
-        batches : Array(Columnar::RecordBatch),
+        schema : Arrow::Schema,
+        batches : Array(Arrow::RecordBatch),
       ) : PutResult
       abstract def do_action(action : Action) : Array(ActionResult)
 
@@ -291,122 +268,12 @@ module Querious
       end
     end
 
-    # Exposes any `Querious::Session` as an Arrow Flight SQL/Query service.
-    #
-    # - `GetFlightInfo(CMD: sql)` -> plans SQL, returns schema + executable `Ticket`
-    # - `GetFlightInfo(PATH: [table])` -> returns table schema + scan `Ticket`
-    # - `DoGet(ticket)` -> executes SQL/table scan and streams `RecordBatch`es live
-    # - `DoPut(PATH: [table], batches)` -> registers ingested batches as a `MemoryTable`
-    # - `ListFlights` -> lists all registered tables in the default schema
-    # - `DoAction` -> built-in `"health"` & `"list_tables"` plus custom action blocks
-    class QueriousFlightService
-      include FlightService
-
-      getter session : Session
-      getter location_uri : String
-
-      @actions = {} of String => Proc(Bytes, Array(ActionResult))
-      @ingested_tables = [] of MemoryTable
-      @mutex = Mutex.new
-
-      def initialize(@session : Session, @location_uri : String = "grpc://127.0.0.1:8815")
-      end
-
-      def register_action(type : String, &block : Bytes -> Array(ActionResult)) : Nil
-        @mutex.synchronize { @actions[type] = block }
-      end
-
-      def get_flight_info(descriptor : FlightDescriptor) : FlightInfo
-        plan = plan_for_descriptor(descriptor)
-        schema_bytes = WireCodec.encode_schema(plan.schema)
-        ticket_bytes = if descriptor.type.cmd?
-                         "sql:#{String.new(descriptor.cmd)}".to_slice
-                       else
-                         "table:#{descriptor.path.join(".")}".to_slice
-                       end
-        ep = FlightEndpoint.new(Ticket.new(ticket_bytes), [Location.new(@location_uri)])
-        FlightInfo.new(schema_bytes, descriptor, [ep])
-      end
-
-      def list_flights(criteria : Criteria) : Array(FlightInfo)
-        default_sch = @session.default_catalog.schema?(@session.default_schema_name)
-        return [] of FlightInfo unless default_sch
-
-        default_sch.table_names.sort!.map do |tname|
-          desc = FlightDescriptor.for_path([tname])
-          get_flight_info(desc)
-        end
-      end
-
-      def do_get(ticket : Ticket) : RecordBatchStream
-        raw = String.new(ticket.ticket)
-        plan = if raw.starts_with?("sql:")
-                 @session.sql(raw.lchop("sql:"))
-               elsif raw.starts_with?("table:")
-                 @session.table(raw.lchop("table:"))
-               else
-                 # Treat bare ticket text as SQL query
-                 @session.sql(raw)
-               end
-        cancel = RequestContext.current.try(&.cancellation) || CancellationToken.new
-        @session.execute_stream(plan, cancel)
-      end
-
-      def do_put(
-        descriptor : FlightDescriptor,
-        schema : Columnar::Schema,
-        batches : Array(Columnar::RecordBatch),
-      ) : PutResult
-        table_name = descriptor.path.empty? ? "flight_put" : descriptor.path.join(".")
-        total_rows = batches.sum(&.row_count).to_i64
-        tbl = @session.register_batches(table_name, schema, batches)
-        @mutex.synchronize { @ingested_tables << tbl }
-        PutResult.new("rows=#{total_rows}".to_slice)
-      end
-
-      def do_action(action : Action) : Array(ActionResult)
-        if custom = @mutex.synchronize { @actions[action.type]? }
-          return custom.call(action.body)
-        end
-
-        case action.type
-        when "health"
-          [ActionResult.new("ok".to_slice)]
-        when "list_tables"
-          default_sch = @session.default_catalog.schema?(@session.default_schema_name)
-          names = default_sch ? default_sch.table_names.sort! : [] of String
-          names.map { |n| ActionResult.new(n.to_slice) }
-        else
-          raise UnsupportedError.new("Unknown Flight action: #{action.type.inspect}")
-        end
-      end
-
-      # Releases all `MemoryTable`s ingested via `DoPut`.
-      def release_ingested : Nil
-        @mutex.synchronize do
-          @ingested_tables.each(&.release)
-          @ingested_tables.clear
-        end
-      end
-
-      private def plan_for_descriptor(descriptor : FlightDescriptor) : LogicalPlan
-        case descriptor.type
-        when .cmd?
-          @session.sql(String.new(descriptor.cmd)).build
-        when .path?
-          @session.table(descriptor.path.join(".")).build
-        else
-          raise Error.new("FlightDescriptor must specify CMD or PATH")
-        end
-      end
-    end
-
     # Multi-fiber concurrent HTTP/2 (h2c & h2/TLS/mTLS) gRPC Arrow Flight server
     # with RFC 7540 connection & per-stream flow control, SETTINGS enforcement,
     # zstd/gzip compression, bounded message sizes, timeouts, and auth interceptors.
     class FlightServer
       getter service : FlightService
-      getter pool : Columnar::MemoryPool
+      getter pool : Arrow::MemoryPool
       getter host : String
       getter port : Int32
       getter tls_context : OpenSSL::SSL::Context::Server?
@@ -425,7 +292,7 @@ module Querious
       @exec_ctx : Fiber::ExecutionContext
       @auth_handler : Proc(Hash(String, String), Bool)?
       @auth_context_handler : Proc(Hash(String, String), AuthContext?)?
-      @sockets_mutex = Mutex.new
+      @sockets_mutex = Sync::Mutex.new
       @active_sockets = Set(TCPSocket).new
       @total_connections = Atomic(Int64).new(0_i64)
 
@@ -437,7 +304,7 @@ module Querious
         @service : FlightService,
         @host : String = "127.0.0.1",
         port : Int32 = 0,
-        @pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        @pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         @exec_ctx : Fiber::ExecutionContext = Fiber::ExecutionContext.default,
         @tls_context : OpenSSL::SSL::Context::Server? = nil,
         @auth_handler : Proc(Hash(String, String), Bool)? = nil,
@@ -543,7 +410,7 @@ module Querious
         io : IO = raw_socket
         ssl_socket : OpenSSL::SSL::Socket::Server? = nil
         writer : H2Grpc::ConnectionWriter? = nil
-        active_mutex = Mutex.new
+        active_mutex = Sync::Mutex.new
         active_cancels = {} of UInt32 => CancellationToken
         inbound_streams = {} of UInt32 => InboundStreamState
         frame_scratch : H2Grpc::NativeByteBuffer? = nil
@@ -744,7 +611,7 @@ module Querious
         headers : Hash(String, String),
         end_stream : Bool,
         inbound_streams : Hash(UInt32, InboundStreamState),
-        active_mutex : Mutex,
+        active_mutex : Sync::Mutex,
         active_cancels : Hash(UInt32, CancellationToken),
       ) : Nil
         if path = headers[":path"]?
@@ -796,7 +663,7 @@ module Querious
         path : String,
         headers : Hash(String, String),
         req_messages : Array(H2Grpc::PooledMessage),
-        active_mutex : Mutex,
+        active_mutex : Sync::Mutex,
         active_cancels : Hash(UInt32, CancellationToken),
       ) : Nil
         # Fast inline execution for non-blocking unary GetFlightInfo or fast bounded
@@ -996,14 +863,14 @@ module Querious
               first = FlightData.from_proto(req_messages[0].bytes)
               desc = first.descriptor || FlightDescriptor.new
               schema = WireCodec.decode_schema(first.data_header)
-              batches = [] of Columnar::RecordBatch
+              batches = [] of Arrow::RecordBatch
               begin
                 (1...req_messages.size).each do |i|
                   fd_hdr, fd_body = WireCodec.parse_flight_data_slices(req_messages[i].bytes)
                   next if fd_hdr.empty? && fd_body.empty?
                   if !fd_hdr.empty?
-                    hdr_type = ArrowIpc.message_header_type(fd_hdr)
-                    next unless hdr_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+                    hdr_type = Arrow::IPC.message_header_type(fd_hdr)
+                    next unless hdr_type == Arrow::IPC::MESSAGE_HEADER_RECORD_BATCH
                   end
                   batches << WireCodec.decode_flight_batch(fd_hdr, fd_body, schema, @pool)
                 end
@@ -1034,7 +901,7 @@ module Querious
           unless cancel.cancelled?
             writer.write_headers(stream_id, OK_TRAILERS_BYTES, end_stream: true)
           end
-        rescue ex : QueryCancelledError
+        rescue ex : CancelledError
           unless writer.closed?
             writer.write_headers(stream_id, resp_hdrs_bytes, end_stream: false) unless headers_sent
             send_trailers(writer, stream_id, "1", ex.message || "Query cancelled") rescue nil
@@ -1084,8 +951,8 @@ module Querious
         property grpc_message : String = ""
         property on_window_update : Proc(UInt32, Nil)? = nil
 
-        @mutex = Mutex.new
-        @decoder_mutex = Mutex.new
+        @mutex = Sync::Mutex.new
+        @decoder_mutex = Sync::Mutex.new
         @queue = Deque({StreamEvent, UInt32}).new
         @notify = Channel(Nil).new(1)
         @closed = false
@@ -1329,7 +1196,7 @@ module Querious
         end
       end
 
-      @@tls_alpn_mutex = Mutex.new
+      @@tls_alpn_mutex = Sync::Mutex.new
 
       protected def self.configure_tls_alpn(tls_ctx : OpenSSL::SSL::Context::Client) : Nil
         @@tls_alpn_mutex.synchronize do
@@ -1351,8 +1218,8 @@ module Querious
       @scheme : String
       @writer : H2Grpc::ConnectionWriter
       @next_stream_id : UInt32 = 1_u32
-      @stream_id_mutex = Mutex.new
-      @streams_mutex = Mutex.new
+      @stream_id_mutex = Sync::Mutex.new
+      @streams_mutex = Sync::Mutex.new
       @streams = {} of UInt32 => StreamReceiver
       @hpack_decoder = H2Grpc::Hpack::Decoder.new
       @closed = Atomic(Bool).new(false)
@@ -1508,15 +1375,25 @@ module Querious
         msgs.map { |b| FlightData.from_proto(b) }
       end
 
-      # Executes `DoGet` and returns a true incremental streaming `RecordBatchStream`
+      # Executes `DoGet` and returns a true incremental streaming `Arrow::BatchStream`
       # decoding batches on-the-fly from a bounded `Channel` into `pool`.
-      def do_get(
+      def do_get_stream(
         ticket : Ticket,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         headers : Hash(String, String)? = nil,
         on_close : Proc(Nil)? = nil,
-        known_schema : Columnar::Schema? = nil,
-      ) : RecordBatchStream
+        known_schema : Arrow::Schema? = nil,
+      ) : Arrow::BatchStream
+        do_get(ticket, pool, headers: headers, on_close: on_close, known_schema: known_schema)
+      end
+
+      def do_get(
+        ticket : Ticket,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        headers : Hash(String, String)? = nil,
+        on_close : Proc(Nil)? = nil,
+        known_schema : Arrow::Schema? = nil,
+      ) : Arrow::BatchStream
         sid, receiver = begin
           open_stream_and_send(PATH_DO_GET, ticket.to_proto, headers)
         rescue ex
@@ -1566,8 +1443,8 @@ module Querious
       # local batch as soon as it is transmitted.
       def do_put(
         descriptor : FlightDescriptor,
-        stream : RecordBatchStream,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        stream : Arrow::BatchStream,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         headers : Hash(String, String)? = nil,
       ) : Array(PutResult)
         sid, receiver = open_stream(PATH_DO_PUT, headers)
@@ -1963,41 +1840,33 @@ module Querious
         remaining.each(&.fail(ex))
       end
 
-      # Incremental streaming `RecordBatchStream` pulling `FlightData` frames from
+      # Incremental streaming `Arrow::BatchStream` pulling `FlightData` frames from
       # a bounded per-stream channel as they arrive over HTTP/2.
-      private class StreamingFlightClientStream < RecordBatchStream
-        getter schema : Columnar::Schema
+      private class StreamingFlightClientStream
+        include Arrow::BatchStream
+
+        getter schema : Arrow::Schema
 
         @receiver : StreamReceiver
         @stream_id : UInt32
         @client : FlightClient
-        @pool : Columnar::MemoryPool
+        @pool : Arrow::MemoryPool
         @on_close : Proc(Nil)?
         @finished = false
-        @wm_sent = false
         @closed = false
 
         def initialize(
-          @schema : Columnar::Schema,
+          @schema : Arrow::Schema,
           @receiver : StreamReceiver,
           @stream_id : UInt32,
           @client : FlightClient,
-          @pool : Columnar::MemoryPool,
+          @pool : Arrow::MemoryPool,
           @on_close : Proc(Nil)? = nil,
         )
         end
 
-        def next_message : StreamMessage
-          return EndOfStream.new if @closed
-
-          if @finished
-            unless @wm_sent
-              @wm_sent = true
-              return Watermark::MAX
-            end
-            close_internal(cancelled: false)
-            return EndOfStream.new
-          end
+        def next_batch : Arrow::RecordBatch?
+          return nil if @closed || @finished
 
           loop do
             ev = begin
@@ -2013,8 +1882,8 @@ module Querious
                 fd_hdr, fd_body = WireCodec.parse_flight_data_slices(ev.bytes)
                 next if fd_hdr.empty? && fd_body.empty?
                 if !fd_hdr.empty?
-                  hdr_type = ArrowIpc.message_header_type(fd_hdr)
-                  next unless hdr_type == ArrowIpc::MESSAGE_HEADER_RECORD_BATCH
+                  hdr_type = Arrow::IPC.message_header_type(fd_hdr)
+                  next unless hdr_type == Arrow::IPC::MESSAGE_HEADER_RECORD_BATCH
                 end
                 return WireCodec.decode_flight_batch(fd_hdr, fd_body, @schema, @pool)
               ensure
@@ -2027,12 +1896,8 @@ module Querious
                 close_internal(cancelled: false)
                 raise Error.new("Flight RPC #{PATH_DO_GET} failed (grpc-status=#{ev.status}): #{ev.message}")
               end
-              unless @wm_sent
-                @wm_sent = true
-                return Watermark::MAX
-              end
               close_internal(cancelled: false)
-              return EndOfStream.new
+              return nil
             when Exception
               @finished = true
               @client.finish_stream_local(@stream_id)
@@ -2104,9 +1969,9 @@ module Querious
       getter dial_failure_backoff : Time::Span
       getter compression : String?
 
-      @mutex = Mutex.new
+      @mutex = Sync::Mutex.new
       @conns = {} of String => Array(PooledConnection)
-      @dial_mutexes = {} of String => Mutex
+      @dial_mutexes = {} of String => Sync::Mutex
       @failed_dial_until = {} of String => Time::Instant
       @closed = Atomic(Bool).new(false)
 
@@ -2258,15 +2123,25 @@ module Querious
       end
 
       # Opens a streaming `do_get` multiplexed over a shared pooled HTTP/2 client
-      # and atomically decrements `active_streams` when the returned `RecordBatchStream`
+      # and atomically decrements `active_streams` when the returned `Arrow::BatchStream`
       # finishes or closes. Transparently reconnects once on a broken reused socket.
+      def do_get_stream(
+        host : String,
+        port : Int32,
+        ticket : Ticket,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
+        headers : Hash(String, String)? = nil,
+      ) : Arrow::BatchStream
+        do_get(host, port, ticket, pool, headers: headers)
+      end
+
       def do_get(
         host : String,
         port : Int32,
         ticket : Ticket,
-        pool : Columnar::MemoryPool = Columnar::MemoryPool.default,
+        pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
         headers : Hash(String, String)? = nil,
-      ) : RecordBatchStream
+      ) : Arrow::BatchStream
         key = endpoint_key(host, port)
         entry, reused = acquire_connection(host, port)
         released = Atomic(Bool).new(false)
@@ -2389,9 +2264,9 @@ module Querious
         port : Int32,
         key : String,
         ticket : Ticket,
-        pool : Columnar::MemoryPool,
+        pool : Arrow::MemoryPool,
         headers : Hash(String, String)?,
-      ) : RecordBatchStream
+      ) : Arrow::BatchStream
         fresh = dial_and_register(host, port)
         fresh_rel = Atomic(Bool).new(false)
         fresh_cb = -> do
@@ -2431,7 +2306,7 @@ module Querious
           if picked
             {picked, nil}
           else
-            {nil, @dial_mutexes[key] ||= Mutex.new}
+            {nil, @dial_mutexes[key] ||= Sync::Mutex.new}
           end
         end
 
@@ -2453,7 +2328,7 @@ module Querious
 
       private def dial_and_register(host : String, port : Int32) : PooledConnection
         key = endpoint_key(host, port)
-        dial_mtx = @mutex.synchronize { @dial_mutexes[key] ||= Mutex.new }
+        dial_mtx = @mutex.synchronize { @dial_mutexes[key] ||= Sync::Mutex.new }
         dial_mtx.synchronize do
           raise Error.new("FlightClientPool is closed") if @closed.get
           stale = [] of FlightClient

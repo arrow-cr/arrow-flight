@@ -1,8 +1,9 @@
 require "compress/gzip"
 require "socket"
-require "querious-columnar"
+require "sync"
+require "arrow-buffer"
 
-module Querious
+module Arrow
   module Flight
     # Pure-Crystal RFC 7540 HTTP/2 (h2c & h2 over TLS) + RFC 7541 HPACK + gRPC
     # length-prefixed wire framing used by `FlightServer` and `FlightClient`.
@@ -242,7 +243,7 @@ module Querious
         MAX_RETAINED_BYTES = 4 * 1024 * 1024 # 4 MiB
         INITIAL_CAPACITY   = 16_384
 
-        @@mutex = Mutex.new
+        @@mutex = Sync::Mutex.new
         @@pool = Array(NativeByteBuffer).new(MAX_POOLED)
 
         def checkout(min_capacity : Int32 = INITIAL_CAPACITY) : NativeByteBuffer
@@ -350,7 +351,7 @@ module Querious
         CONTENTSIZE_ERROR   = UInt64::MAX - 1_u64
         MAX_POOLED_DSTREAMS = 16
 
-        @@dstream_mutex = Mutex.new
+        @@dstream_mutex = Sync::Mutex.new
         @@dstreams = Array(Void*).new(MAX_POOLED_DSTREAMS)
 
         def compress_into(src : Bytes, buf : NativeByteBuffer, level : Int32 = 3) : Nil
@@ -548,9 +549,9 @@ module Querious
 
         MAX_POOLED_STREAMS = 16
 
-        @@inflate_mutex = Mutex.new
+        @@inflate_mutex = Sync::Mutex.new
         @@inflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_STREAMS)
-        @@deflate_mutex = Mutex.new
+        @@deflate_mutex = Sync::Mutex.new
         @@deflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_STREAMS)
 
         def compress_into(src : Bytes, buf : NativeByteBuffer) : Nil
@@ -1774,8 +1775,8 @@ module Querious
         getter write_timeout : Time::Span?
 
         @io : IO
-        @write_mutex = Mutex.new
-        @fc_mutex = Mutex.new
+        @write_mutex = Sync::Mutex.new
+        @fc_mutex = Sync::Mutex.new
         @conn_send_window : Int64 = RFC_INITIAL_WINDOW_SIZE
         @peer_initial_window : Int64 = RFC_INITIAL_WINDOW_SIZE
         @peer_max_frame_size : Int32 = MIN_MAX_FRAME_SIZE.to_i32
