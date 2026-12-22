@@ -1463,5 +1463,39 @@ describe "Arrow Flight HTTP/2 gRPC Server & Client" do
         end
       end
     end
+
+    it "cleanly closes Flight DoGet stream on early-exit with_batches &.first(1) with zero leaks" do
+      with_checked_pool do |server_pool|
+        with_checked_pool do |client_pool|
+          schema = Arrow::Schema.new([
+            Arrow::Field.new("id", Arrow::DataType.int64, false),
+          ])
+          batches = (0...4).map do |b|
+            Arrow::RecordBatch.new(schema, [
+              Arrow::Int64Array.from_values([b.to_i64 * 10_i64, b.to_i64 * 10_i64 + 1_i64], pool: server_pool),
+            ] of Arrow::ColumnArray)
+          end
+
+          service = TestFlightService.new
+          service.register_table("multi_batches", schema, batches)
+          batches.each(&.release)
+
+          server = Arrow::Flight::FlightServer.new(service, host: "127.0.0.1", port: 0, pool: server_pool)
+          server.start
+          client = Arrow::Flight::FlightClient.connect("127.0.0.1", server.port)
+          begin
+            ticket = Arrow::Flight::Ticket.new("table:multi_batches".to_slice)
+            first_ids = client.do_get(ticket, pool: client_pool).with_batches do |cursor|
+              cursor.first(1).map { |b| b[0].as(Arrow::Int64Array).to_a }.to_a
+            end
+            first_ids.should eq([[0_i64, 1_i64]])
+          ensure
+            client.close
+            server.stop
+            service.release
+          end
+        end
+      end
+    end
   end
 end
