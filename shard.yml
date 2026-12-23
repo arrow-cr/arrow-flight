@@ -22,9 +22,6 @@ dependencies:
   zstd:
     github: compress-cr/zstd
     branch: main
-  deflate:
-    github: compress-cr/deflate
-    branch: main
 
 crystal: '>= 1.22.0'
 license: MIT

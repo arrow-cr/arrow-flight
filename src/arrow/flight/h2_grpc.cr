@@ -1,4 +1,4 @@
-require "deflate"
+require "compress/gzip"
 require "zstd"
 require "socket"
 require "sync"
@@ -68,7 +68,7 @@ module Arrow
       class ProtocolError < Error
       end
 
-      # Minimal zlib reset binding (zlib is already linked via `deflate`).
+      # Minimal zlib reset binding (zlib is linked via stdlib `compress/gzip`).
       @[Link("z")]
       lib LibZReset
         fun inflate_reset = inflateReset(stream : LibZ::ZStream*) : LibZ::Error
@@ -312,7 +312,8 @@ module Arrow
       end
 
       # Bounded Zstd compression/decompression helper delegating context pooling
-      # to `::Zstd` while strictly enforcing `max_decompressed_bytes`.
+      # and compression directly to `::Zstd` while strictly enforcing
+      # `max_decompressed_bytes` during streaming decompression.
       module Zstd
         extend self
 
@@ -322,7 +323,7 @@ module Arrow
         def compress_into(src : Bytes, buf : NativeByteBuffer, level : Int32 = 3) : Nil
           bound = ::Zstd.compress_bound(src.size)
           dst = buf.writable_slice(bound)
-          written = ::Zstd.compress_into(src.to_unsafe, src.size, dst.to_unsafe, bound, level)
+          written = ::Zstd.with_cctx { |cctx| ::Zstd.compress_into_with_ctx(cctx, src, dst, level) }
           buf.advance(written)
         rescue ex : ::Zstd::Error
           raise Error.new(ex.message)
@@ -337,7 +338,7 @@ module Arrow
         end
 
         def compress(src : Bytes, level : Int32 = 3) : Bytes
-          ::Zstd.compress(src, level)
+          ::Zstd.with_cctx { |cctx| ::Zstd.compress_with_ctx(cctx, src, level) }
         rescue ex : ::Zstd::Error
           raise Error.new(ex.message)
         end
@@ -379,13 +380,12 @@ module Arrow
             total = 0_i64
             last_ret = LibC::SizeT.new(1)
 
-            while in_buf.pos < in_buf.size
+            loop do
+              prev_in = in_buf.pos
               out_slice = buf.writable_slice(16_384)
               chunk_cap = out_slice.size
               rem = max_decompressed_bytes.to_i64 - total + 1_i64
-              if rem < chunk_cap.to_i64
-                chunk_cap = Math.max(1, rem.to_i32)
-              end
+              chunk_cap = Math.max(1, rem.to_i32) if rem < chunk_cap.to_i64
               out_buf = ::LibZstd::OutBuffer.new(
                 dst: out_slice.to_unsafe.as(Void*),
                 size: LibC::SizeT.new(chunk_cap),
@@ -406,38 +406,7 @@ module Arrow
                 end
                 buf.advance(produced.to_i32)
               end
-            end
-
-            # Drain any buffered output remaining inside the decoder state
-            while last_ret > 0
-              out_slice = buf.writable_slice(16_384)
-              chunk_cap = out_slice.size
-              rem = max_decompressed_bytes.to_i64 - total + 1_i64
-              if rem < chunk_cap.to_i64
-                chunk_cap = Math.max(1, rem.to_i32)
-              end
-              out_buf = ::LibZstd::OutBuffer.new(
-                dst: out_slice.to_unsafe.as(Void*),
-                size: LibC::SizeT.new(chunk_cap),
-                pos: LibC::SizeT.new(0),
-              )
-              ret = ::LibZstd.decompress_stream(dctx, pointerof(out_buf), pointerof(in_buf))
-              if ::LibZstd.is_error(ret) != 0_u32
-                raise Error.new("Zstd decompression failed: #{String.new(::LibZstd.get_error_name(ret))}")
-              end
-              produced = out_buf.pos.to_i64
-              if produced > 0
-                total += produced
-                if total > max_decompressed_bytes.to_i64
-                  raise Error.new(
-                    "Decompressed zstd gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
-                  )
-                end
-                buf.advance(produced.to_i32)
-              else
-                break if ret == last_ret
-              end
-              last_ret = ret
+              break if in_buf.pos >= in_buf.size && (ret == 0 || (produced == 0 && in_buf.pos == prev_in))
             end
 
             raise Error.new("Truncated zstd frame in gRPC message") if last_ret != 0
@@ -465,49 +434,48 @@ module Arrow
 
         def decompress(src : Bytes, max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES) : Bytes
           return Bytes.empty if src.empty?
-          with_decompressed(src, max_decompressed_bytes) { |s| copy_gc(s) }
-        end
-
-        @[AlwaysInline]
-        private def copy_gc(slice : Bytes) : Bytes
-          return Bytes.empty if slice.empty?
-          result = Bytes.new(slice.size)
-          Intrinsics.memcpy(result.to_unsafe.as(Void*), slice.to_unsafe.as(Void*), slice.size.to_u64, false)
-          result
+          BufferPool.with_buffer do |buf|
+            decompress_into(src, buf, max_decompressed_bytes)
+            buf.to_gc_bytes
+          end
         end
       end
 
       # Bounded Gzip compression/decompression helper preventing zip bombs.
-      # Delegates Gzip compression to pooled `::Deflate::ScratchPool` while
+      # Uses Crystal stdlib `Compress::Gzip::Writer` for compression while
       # keeping bounded incremental streaming inflate for `max_decompressed_bytes`
       # and multi-member RFC 1952 gRPC payloads.
       module Gzip
         extend self
 
         MAX_POOLED_STREAMS = 16
+        COMPRESSION_LEVEL  =  1
 
         @@inflate_mutex = Sync::Mutex.new
         @@inflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_STREAMS)
 
         def compress_into(src : Bytes, buf : NativeByteBuffer) : Nil
-          ::Deflate::ScratchPool.with_scratch do |sc|
-            buf.write(sc.compress_gzip(src, level: -1))
+          Compress::Gzip::Writer.open(buf, level: COMPRESSION_LEVEL) do |gz|
+            gz.write(src) unless src.empty?
           end
-        rescue ex : ::Deflate::Error
+        rescue ex : Compress::Gzip::Error | Compress::Deflate::Error | IO::Error
           raise Error.new(ex.message)
         end
 
         def with_compressed(src : Bytes, & : Bytes -> T) : T forall T
-          ::Deflate::ScratchPool.with_scratch do |sc|
-            yield sc.compress_gzip(src, level: -1)
+          BufferPool.with_buffer do |buf|
+            compress_into(src, buf)
+            yield buf.to_slice
           end
-        rescue ex : ::Deflate::Error
-          raise Error.new(ex.message)
         end
 
         def compress(src : Bytes) : Bytes
-          ::Deflate.compress_gzip(src, level: -1)
-        rescue ex : ::Deflate::Error
+          io = IO::Memory.new
+          Compress::Gzip::Writer.open(io, level: COMPRESSION_LEVEL) do |gz|
+            gz.write(src) unless src.empty?
+          end
+          io.to_slice
+        rescue ex : Compress::Gzip::Error | Compress::Deflate::Error | IO::Error
           raise Error.new(ex.message)
         end
 
@@ -587,7 +555,10 @@ module Arrow
 
         def decompress(src : Bytes, max_decompressed_bytes : Int32 = DEFAULT_MAX_DECOMPRESSED_BYTES) : Bytes
           return Bytes.empty if src.empty?
-          with_decompressed(src, max_decompressed_bytes) { |s| copy_gc(s) }
+          BufferPool.with_buffer do |buf|
+            decompress_into(src, buf, max_decompressed_bytes)
+            buf.to_gc_bytes
+          end
         end
 
         private def checkout_inflate : Pointer(LibZ::ZStream)
@@ -624,14 +595,6 @@ module Arrow
           end
           LibZ.inflateEnd(stream)
           LibC.free(stream.as(Void*))
-        end
-
-        @[AlwaysInline]
-        private def copy_gc(slice : Bytes) : Bytes
-          return Bytes.empty if slice.empty?
-          result = Bytes.new(slice.size)
-          Intrinsics.memcpy(result.to_unsafe.as(Void*), slice.to_unsafe.as(Void*), slice.size.to_u64, false)
-          result
         end
       end
 
