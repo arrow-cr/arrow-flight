@@ -50,20 +50,23 @@ module Arrow
 
       # Encodes a Crystal `Time` as `google.protobuf.Timestamp` (seconds=1, nanos=2).
       def self.encode_timestamp(time : Time) : Bytes
+        encode_fast { |w| encode_timestamp_to(time, w) }
+      end
+
+      def self.encode_timestamp_to(time : Time, w : FastWriterRef) : Nil
         utc = time.to_utc
-        seconds = utc.to_unix
-        nanos = utc.nanosecond
-        w = Writer.new
-        w.write_int64_field(1, seconds)
-        w.write_int32_field(2, nanos)
-        w.to_slice
+        w.write_int64_field(1, utc.to_unix)
+        w.write_int32_field(2, utc.nanosecond)
       end
 
       # Decodes a `google.protobuf.Timestamp` message into a UTC Crystal `Time`.
       def self.decode_timestamp(bytes : Bytes) : Time
+        decode_timestamp_from(SliceReader.new(bytes))
+      end
+
+      def self.decode_timestamp_from(r : SliceReader) : Time
         seconds = 0_i64
         nanos = 0_i32
-        r = Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then seconds = r.read_int64
@@ -1598,19 +1601,20 @@ module Arrow
       def initialize(@type : DescriptorType = DescriptorType::Unknown, @cmd : Bytes = Bytes.empty, @path : Array(String) = [] of String)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_int32_field(1, @type.value)
         w.write_bytes_field(2, @cmd)
         @path.each { |p| w.write_string_field(3, p) }
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : FlightDescriptor
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : FlightDescriptor
         t = DescriptorType::Unknown
         cmd = Bytes.empty
         path = [] of String
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then t = DescriptorType.from_value(r.read_int32)
@@ -1620,6 +1624,10 @@ module Arrow
           end
         end
         new(t, cmd, path)
+      end
+
+      def self.from_proto(bytes : Bytes) : FlightDescriptor
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1633,19 +1641,24 @@ module Arrow
         new(str.to_slice)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @ticket)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : Ticket
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : Ticket
         t = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (t = r.read_bytes) : r.skip(wt)
         end
         new(t)
+      end
+
+      def self.from_proto(bytes : Bytes) : Ticket
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1655,19 +1668,24 @@ module Arrow
       def initialize(@uri : String)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @uri)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : Location
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : Location
         uri = ""
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (uri = r.read_string) : r.skip(wt)
         end
         new(uri)
+      end
+
+      def self.from_proto(bytes : Bytes) : Location
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1685,33 +1703,38 @@ module Arrow
       )
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
-        w.write_message_field(1, @ticket.to_proto)
-        @locations.each { |loc| w.write_message_field(2, loc.to_proto) }
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_message(1) { @ticket.encode_to(w) }
+        @locations.each { |loc| w.write_message(2) { loc.encode_to(w) } }
         if exp = @expiration_time
-          w.write_message_field(3, Protobuf.encode_timestamp(exp))
+          w.write_message(3) { Protobuf.encode_timestamp_to(exp, w) }
         end
         w.write_bytes_field(4, @app_metadata)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : FlightEndpoint
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : FlightEndpoint
         tk = Ticket.new(Bytes.empty)
         locs = [] of Location
         exp : Time? = nil
         meta = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
-          when 1 then tk = Ticket.from_proto(r.read_bytes)
-          when 2 then locs << Location.from_proto(r.read_bytes)
-          when 3 then exp = Protobuf.decode_timestamp(r.read_bytes)
+          when 1 then tk = Ticket.from_reader(r.read_sub_reader)
+          when 2 then locs << Location.from_reader(r.read_sub_reader)
+          when 3 then exp = Protobuf.decode_timestamp_from(r.read_sub_reader)
           when 4 then meta = r.read_bytes
           else        r.skip(wt)
           end
         end
         new(tk, locs, exp, meta)
+      end
+
+      def self.from_proto(bytes : Bytes) : FlightEndpoint
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1735,21 +1758,23 @@ module Arrow
       )
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @schema_bytes)
-        w.write_message_field(2, @descriptor.to_proto)
-        @endpoints.each { |ep| w.write_message_field(3, ep.to_proto) }
+        w.write_message(2) { @descriptor.encode_to(w) }
+        @endpoints.each { |ep| w.write_message(3) { ep.encode_to(w) } }
         # Per Flight.proto (proto3): 0 is omitted on the wire; -1 (unknown) is
         # explicitly encoded as a 10-byte two's-complement varint.
         w.write_int64_field(4, @total_records)
         w.write_int64_field(5, @total_bytes)
         w.write_bool_field(6, @ordered)
         w.write_bytes_field(7, @app_metadata)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : FlightInfo
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : FlightInfo
         sb = Bytes.empty
         desc = FlightDescriptor.new
         eps = [] of FlightEndpoint
@@ -1757,12 +1782,11 @@ module Arrow
         tb = 0_i64
         ord = false
         meta = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then sb = r.read_bytes
-          when 2 then desc = FlightDescriptor.from_proto(r.read_bytes)
-          when 3 then eps << FlightEndpoint.from_proto(r.read_bytes)
+          when 2 then desc = FlightDescriptor.from_reader(r.read_sub_reader)
+          when 3 then eps << FlightEndpoint.from_reader(r.read_sub_reader)
           when 4 then recs = r.read_int64
           when 5 then tb = r.read_int64
           when 6 then ord = r.read_bool
@@ -1772,6 +1796,10 @@ module Arrow
         end
         new(sb, desc, eps, recs, tb, ord, meta)
       end
+
+      def self.from_proto(bytes : Bytes) : FlightInfo
+        from_reader(Protobuf::SliceReader.new(bytes))
+      end
     end
 
     struct SchemaResult
@@ -1780,19 +1808,24 @@ module Arrow
       def initialize(@schema : Bytes = Bytes.empty)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @schema)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : SchemaResult
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : SchemaResult
         s = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (s = r.read_bytes) : r.skip(wt)
         end
         new(s)
+      end
+
+      def self.from_proto(bytes : Bytes) : SchemaResult
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1803,17 +1836,18 @@ module Arrow
       def initialize(@protocol_version : UInt64 = 0_u64, @payload : Bytes = Bytes.empty)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_uint64_field(1, @protocol_version)
         w.write_bytes_field(2, @payload)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : HandshakeRequest
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : HandshakeRequest
         ver = 0_u64
         payload = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then ver = r.read_uint64
@@ -1822,6 +1856,10 @@ module Arrow
           end
         end
         new(ver, payload)
+      end
+
+      def self.from_proto(bytes : Bytes) : HandshakeRequest
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1832,17 +1870,18 @@ module Arrow
       def initialize(@protocol_version : UInt64 = 0_u64, @payload : Bytes = Bytes.empty)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_uint64_field(1, @protocol_version)
         w.write_bytes_field(2, @payload)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : HandshakeResponse
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : HandshakeResponse
         ver = 0_u64
         payload = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then ver = r.read_uint64
@@ -1851,6 +1890,10 @@ module Arrow
           end
         end
         new(ver, payload)
+      end
+
+      def self.from_proto(bytes : Bytes) : HandshakeResponse
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1862,17 +1905,18 @@ module Arrow
       def initialize(@username : String = "", @password : String = "")
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(2, @username)
         w.write_string_field(3, @password)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : BasicAuth
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : BasicAuth
         user = ""
         pass = ""
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 2 then user = r.read_string
@@ -1881,6 +1925,10 @@ module Arrow
           end
         end
         new(user, pass)
+      end
+
+      def self.from_proto(bytes : Bytes) : BasicAuth
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1891,17 +1939,18 @@ module Arrow
       def initialize(@type : String = "", @description : String = "")
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @type)
         w.write_string_field(2, @description)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : ActionType
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : ActionType
         t = ""
         d = ""
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then t = r.read_string
@@ -1911,6 +1960,10 @@ module Arrow
         end
         new(t, d)
       end
+
+      def self.from_proto(bytes : Bytes) : ActionType
+        from_reader(Protobuf::SliceReader.new(bytes))
+      end
     end
 
     struct CancelFlightInfoRequest
@@ -1919,19 +1972,24 @@ module Arrow
       def initialize(@info : FlightInfo)
       end
 
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_message(1) { @info.encode_to(w) }
+      end
+
       def to_proto : Bytes
-        w = Protobuf::Writer.new
-        w.write_message_field(1, @info.to_proto)
-        w.to_slice
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : CancelFlightInfoRequest
+        info = FlightInfo.new(Bytes.empty, FlightDescriptor.new)
+        r.each_field do |fn, wt|
+          fn == 1 ? (info = FlightInfo.from_reader(r.read_sub_reader)) : r.skip(wt)
+        end
+        new(info)
       end
 
       def self.from_proto(bytes : Bytes) : CancelFlightInfoRequest
-        info = FlightInfo.new(Bytes.empty, FlightDescriptor.new)
-        r = Protobuf::Reader.new(bytes)
-        r.each_field do |fn, wt|
-          fn == 1 ? (info = FlightInfo.from_proto(r.read_bytes)) : r.skip(wt)
-        end
-        new(info)
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1941,19 +1999,24 @@ module Arrow
       def initialize(@status : CancelStatus = CancelStatus::Unspecified)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_int32_field(1, @status.value)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : CancelFlightInfoResult
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : CancelFlightInfoResult
         st = CancelStatus::Unspecified
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (st = CancelStatus.from_value(r.read_int32)) : r.skip(wt)
         end
         new(st)
+      end
+
+      def self.from_proto(bytes : Bytes) : CancelFlightInfoResult
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -1971,27 +2034,28 @@ module Arrow
       )
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         if d = @descriptor
-          w.write_message_field(1, d.to_proto)
+          w.write_message(1) { d.encode_to(w) }
         end
         w.write_bytes_field(2, @data_header)
         w.write_bytes_field(3, @app_metadata)
         # Official Flight.proto specifies field 1000 for data_body (zero-copy friendly)
         w.write_bytes_field(1000, @data_body)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : FlightData
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : FlightData
         desc : FlightDescriptor? = nil
         hdr = Bytes.empty
         meta = Bytes.empty
         body = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
-          when    1 then desc = FlightDescriptor.from_proto(r.read_bytes)
+          when    1 then desc = FlightDescriptor.from_reader(r.read_sub_reader)
           when    2 then hdr = r.read_bytes
           when    3 then meta = r.read_bytes
           when 1000 then body = r.read_bytes
@@ -1999,6 +2063,10 @@ module Arrow
           end
         end
         new(desc, hdr, meta, body)
+      end
+
+      def self.from_proto(bytes : Bytes) : FlightData
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -2008,19 +2076,24 @@ module Arrow
       def initialize(@app_metadata : Bytes = Bytes.empty)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @app_metadata)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : PutResult
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : PutResult
         meta = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (meta = r.read_bytes) : r.skip(wt)
         end
         new(meta)
+      end
+
+      def self.from_proto(bytes : Bytes) : PutResult
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -2030,19 +2103,24 @@ module Arrow
       def initialize(@expression : Bytes = Bytes.empty)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @expression)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : Criteria
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : Criteria
         expr = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (expr = r.read_bytes) : r.skip(wt)
         end
         new(expr)
+      end
+
+      def self.from_proto(bytes : Bytes) : Criteria
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
@@ -2053,17 +2131,18 @@ module Arrow
       def initialize(@type : String, @body : Bytes = Bytes.empty)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @type)
         w.write_bytes_field(2, @body)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : Action
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : Action
         t = ""
         b = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           case fn
           when 1 then t = r.read_string
@@ -2073,6 +2152,10 @@ module Arrow
         end
         new(t, b)
       end
+
+      def self.from_proto(bytes : Bytes) : Action
+        from_reader(Protobuf::SliceReader.new(bytes))
+      end
     end
 
     struct ActionResult
@@ -2081,31 +2164,42 @@ module Arrow
       def initialize(@body : Bytes = Bytes.empty)
       end
 
-      def to_proto : Bytes
-        w = Protobuf::Writer.new
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @body)
-        w.to_slice
       end
 
-      def self.from_proto(bytes : Bytes) : ActionResult
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      def self.from_reader(r : Protobuf::SliceReader) : ActionResult
         b = Bytes.empty
-        r = Protobuf::Reader.new(bytes)
         r.each_field do |fn, wt|
           fn == 1 ? (b = r.read_bytes) : r.skip(wt)
         end
         new(b)
       end
+
+      def self.from_proto(bytes : Bytes) : ActionResult
+        from_reader(Protobuf::SliceReader.new(bytes))
+      end
     end
 
     struct Empty
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+      end
+
       def to_proto : Bytes
         Bytes.empty
       end
 
-      def self.from_proto(bytes : Bytes) : Empty
-        r = Protobuf::Reader.new(bytes)
+      def self.from_reader(r : Protobuf::SliceReader) : Empty
         r.each_field { |_fn, wt| r.skip(wt) }
         new
+      end
+
+      def self.from_proto(bytes : Bytes) : Empty
+        from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
   end

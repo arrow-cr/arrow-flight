@@ -2,6 +2,7 @@ require "compress/gzip"
 require "socket"
 require "sync"
 require "arrow-buffer"
+require "arrow-ipc"
 
 module Arrow
   module Flight
@@ -81,6 +82,16 @@ module Arrow
           pos : LibC::SizeT
         end
 
+        fun create_cctx = ZSTD_createCCtx : Void*
+        fun free_cctx = ZSTD_freeCCtx(cctx : Void*) : LibC::SizeT
+        fun compress_cctx = ZSTD_compressCCtx(
+          cctx : Void*,
+          dst : Void*,
+          dst_capacity : LibC::SizeT,
+          src : Void*,
+          src_size : LibC::SizeT,
+          compression_level : LibC::Int,
+        ) : LibC::SizeT
         fun compress = ZSTD_compress(
           dst : Void*,
           dst_capacity : LibC::SizeT,
@@ -115,6 +126,8 @@ module Arrow
       # Callers MUST NOT retain slices from `#to_slice` after returning the buffer
       # to `BufferPool` or calling `#free`.
       class NativeByteBuffer < IO
+        include Arrow::IPC::DirectWritableBuffer
+
         DEFAULT_INITIAL_CAPACITY = 16_384
 
         @ptr : Pointer(UInt8)
@@ -350,25 +363,60 @@ module Arrow
         CONTENTSIZE_UNKNOWN = UInt64::MAX
         CONTENTSIZE_ERROR   = UInt64::MAX - 1_u64
         MAX_POOLED_DSTREAMS = 16
+        MAX_POOLED_CCTXS    = 16
 
         @@dstream_mutex = Sync::Mutex.new
         @@dstreams = Array(Void*).new(MAX_POOLED_DSTREAMS)
+        @@cctx_mutex = Sync::Mutex.new
+        @@cctxs = Array(Void*).new(MAX_POOLED_CCTXS)
 
         def compress_into(src : Bytes, buf : NativeByteBuffer, level : Int32 = 3) : Nil
           bound = LibZstd.compress_bound(src.size.to_u64).to_i32
           dst = buf.writable_slice(bound)
-          res = LibZstd.compress(
-            dst.to_unsafe.as(Void*),
-            bound.to_u64,
-            src.to_unsafe.as(Void*),
-            src.size.to_u64,
-            level
-          )
-          if LibZstd.is_error(res) != 0
-            msg = String.new(LibZstd.get_error_name(res))
-            raise Error.new("Zstd compression failed: #{msg}")
+          cctx = checkout_cctx
+          reusable = false
+          begin
+            res = LibZstd.compress_cctx(
+              cctx,
+              dst.to_unsafe.as(Void*),
+              bound.to_u64,
+              src.to_unsafe.as(Void*),
+              src.size.to_u64,
+              level
+            )
+            if LibZstd.is_error(res) != 0
+              msg = String.new(LibZstd.get_error_name(res))
+              raise Error.new("Zstd compression failed: #{msg}")
+            end
+            reusable = true
+            buf.advance(res.to_i32)
+          ensure
+            checkin_cctx(cctx, reusable)
           end
-          buf.advance(res.to_i32)
+        end
+
+        private def checkout_cctx : Void*
+          cctx = @@cctx_mutex.synchronize { @@cctxs.pop? }
+          unless cctx
+            cctx = LibZstd.create_cctx
+            raise Error.new("Failed to create ZSTD_CCtx") if cctx.null?
+          end
+          cctx
+        end
+
+        private def checkin_cctx(cctx : Void*, reusable : Bool) : Nil
+          if reusable
+            pooled = @@cctx_mutex.synchronize do
+              if @@cctxs.size < MAX_POOLED_CCTXS
+                @@cctxs << cctx
+                true
+              else
+                false
+              end
+            end
+            return if pooled
+          end
+          LibZstd.free_cctx(cctx)
         end
 
         def with_compressed(src : Bytes, level : Int32 = 3, & : Bytes -> T) : T forall T
@@ -1358,12 +1406,24 @@ module Arrow
           when 16
             s = Slice.new(ptr, 16)
             return "application/grpc" if s == "application/grpc".to_slice
+          when 20
+            s = Slice.new(ptr, 20)
+            return "grpc-accept-encoding" if s == "grpc-accept-encoding".to_slice
+            return "identity, gzip, zstd" if s == "identity, gzip, zstd".to_slice
           when 42
             s = Slice.new(ptr, 42)
             return "/arrow.flight.protocol.FlightService/DoGet" if s == "/arrow.flight.protocol.FlightService/DoGet".to_slice
+            return "/arrow.flight.protocol.FlightService/DoPut" if s == "/arrow.flight.protocol.FlightService/DoPut".to_slice
+          when 45
+            s = Slice.new(ptr, 45)
+            return "/arrow.flight.protocol.FlightService/DoAction" if s == "/arrow.flight.protocol.FlightService/DoAction".to_slice
           when 46
             s = Slice.new(ptr, 46)
             return "/arrow.flight.protocol.FlightService/Handshake" if s == "/arrow.flight.protocol.FlightService/Handshake".to_slice
+            return "/arrow.flight.protocol.FlightService/GetSchema" if s == "/arrow.flight.protocol.FlightService/GetSchema".to_slice
+          when 48
+            s = Slice.new(ptr, 48)
+            return "/arrow.flight.protocol.FlightService/ListFlights" if s == "/arrow.flight.protocol.FlightService/ListFlights".to_slice
           when 50
             s = Slice.new(ptr, 50)
             return "/arrow.flight.protocol.FlightService/GetFlightInfo" if s == "/arrow.flight.protocol.FlightService/GetFlightInfo".to_slice

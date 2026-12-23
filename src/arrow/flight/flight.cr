@@ -403,7 +403,7 @@ module Arrow
         @sockets_mutex.synchronize { @active_sockets.add(raw_socket) }
         raw_socket.tcp_nodelay = true
         raw_socket.sync = false
-        raw_socket.buffer_size = 65_536
+        raw_socket.buffer_size = 262_144
         raw_socket.write_timeout = @write_timeout if @write_timeout
         raw_socket.read_timeout = @read_timeout if @read_timeout
 
@@ -776,18 +776,32 @@ module Arrow
               desc = FlightDescriptor.from_proto(req_messages[0].bytes)
               info = @service.get_flight_info(desc)
               unless cancel.cancelled?
-                writer.write_unary_grpc_response(
-                  stream_id, resp_hdrs_bytes, info.to_proto, OK_TRAILERS_BYTES, compression: resp_comp
-                )
+                stack_buf = uninitialized StaticArray(UInt8, 2048)
+                fw = Protobuf::FastWriter.new(stack_buf.to_unsafe, 2048, false)
+                begin
+                  info.encode_to(Protobuf::FastWriterRef.new(pointerof(fw)))
+                  writer.write_unary_grpc_response(
+                    stream_id, resp_hdrs_bytes, fw.to_slice, OK_TRAILERS_BYTES, compression: resp_comp
+                  )
+                ensure
+                  fw.free
+                end
               end
               return
             when PATH_GET_SCHEMA
               desc = FlightDescriptor.from_proto(req_messages[0].bytes)
               schema_res = @service.get_schema(desc)
               unless cancel.cancelled?
-                writer.write_unary_grpc_response(
-                  stream_id, resp_hdrs_bytes, schema_res.to_proto, OK_TRAILERS_BYTES, compression: resp_comp
-                )
+                stack_buf = uninitialized StaticArray(UInt8, 2048)
+                fw = Protobuf::FastWriter.new(stack_buf.to_unsafe, 2048, false)
+                begin
+                  schema_res.encode_to(Protobuf::FastWriterRef.new(pointerof(fw)))
+                  writer.write_unary_grpc_response(
+                    stream_id, resp_hdrs_bytes, fw.to_slice, OK_TRAILERS_BYTES, compression: resp_comp
+                  )
+                ensure
+                  fw.free
+                end
               end
               return
             when PATH_LIST_FLIGHTS
@@ -876,9 +890,16 @@ module Arrow
                 end
                 res = @service.do_put(desc, schema, batches)
                 unless cancel.cancelled?
-                  writer.write_unary_grpc_response(
-                    stream_id, resp_hdrs_bytes, res.to_proto, OK_TRAILERS_BYTES, compression: resp_comp
-                  )
+                  put_stack_buf = uninitialized StaticArray(UInt8, 512)
+                  put_fw = Protobuf::FastWriter.new(put_stack_buf.to_unsafe, 512, false)
+                  begin
+                    res.encode_to(Protobuf::FastWriterRef.new(pointerof(put_fw)))
+                    writer.write_unary_grpc_response(
+                      stream_id, resp_hdrs_bytes, put_fw.to_slice, OK_TRAILERS_BYTES, compression: resp_comp
+                    )
+                  ensure
+                    put_fw.free
+                  end
                 end
                 return
               rescue ex
@@ -1245,7 +1266,7 @@ module Arrow
         tcp = TCPSocket.new(host, port, connect_timeout: read_timeout)
         tcp.tcp_nodelay = true
         tcp.sync = false
-        tcp.buffer_size = 65_536
+        tcp.buffer_size = 262_144
         tcp.write_timeout = write_timeout if write_timeout
 
         if tls_ctx = tls_context
@@ -1311,7 +1332,7 @@ module Arrow
           @raw_socket ||= sock
           sock.tcp_nodelay = true
           sock.sync = false
-          sock.buffer_size = 65_536
+          sock.buffer_size = 262_144
         end
         [PATH_HANDSHAKE, PATH_GET_FLIGHT_INFO, PATH_GET_SCHEMA, PATH_LIST_FLIGHTS, PATH_DO_GET, PATH_DO_PUT, PATH_DO_ACTION].each do |p|
           @cached_req_headers[p] = H2Grpc::Hpack.encode_headers(build_request_headers(p, nil))
@@ -1337,32 +1358,64 @@ module Arrow
         descriptor : FlightDescriptor,
         headers : Hash(String, String)? = nil,
       ) : FlightInfo
-        msgs = unary_or_server_stream(PATH_GET_FLIGHT_INFO, [descriptor.to_proto], headers)
-        FlightInfo.from_proto(msgs[0])
+        stack_buf = uninitialized StaticArray(UInt8, 2048)
+        fw = Protobuf::FastWriter.new(stack_buf.to_unsafe, 2048, false)
+        begin
+          descriptor.encode_to(Protobuf::FastWriterRef.new(pointerof(fw)))
+          unary_rpc(PATH_GET_FLIGHT_INFO, fw.to_slice, headers) do |resp_bytes|
+            FlightInfo.from_proto(resp_bytes)
+          end
+        ensure
+          fw.free
+        end
       end
 
       def get_schema(
         descriptor : FlightDescriptor,
         headers : Hash(String, String)? = nil,
       ) : SchemaResult
-        msgs = unary_or_server_stream(PATH_GET_SCHEMA, [descriptor.to_proto], headers)
-        SchemaResult.from_proto(msgs[0])
+        stack_buf = uninitialized StaticArray(UInt8, 2048)
+        fw = Protobuf::FastWriter.new(stack_buf.to_unsafe, 2048, false)
+        begin
+          descriptor.encode_to(Protobuf::FastWriterRef.new(pointerof(fw)))
+          unary_rpc(PATH_GET_SCHEMA, fw.to_slice, headers) do |resp_bytes|
+            SchemaResult.from_proto(resp_bytes)
+          end
+        ensure
+          fw.free
+        end
       end
 
       def list_flights(
         criteria : Criteria = Criteria.new,
         headers : Hash(String, String)? = nil,
       ) : Array(FlightInfo)
-        msgs = unary_or_server_stream(PATH_LIST_FLIGHTS, [criteria.to_proto], headers)
-        msgs.map { |b| FlightInfo.from_proto(b) }
+        stack_buf = uninitialized StaticArray(UInt8, 1024)
+        fw = Protobuf::FastWriter.new(stack_buf.to_unsafe, 1024, false)
+        begin
+          criteria.encode_to(Protobuf::FastWriterRef.new(pointerof(fw)))
+          stream_rpc_map(PATH_LIST_FLIGHTS, fw.to_slice, headers) do |resp_bytes|
+            FlightInfo.from_proto(resp_bytes)
+          end
+        ensure
+          fw.free
+        end
       end
 
       def do_action(
         action : Action,
         headers : Hash(String, String)? = nil,
       ) : Array(ActionResult)
-        msgs = unary_or_server_stream(PATH_DO_ACTION, [action.to_proto], headers)
-        msgs.map { |b| ActionResult.from_proto(b) }
+        stack_buf = uninitialized StaticArray(UInt8, 2048)
+        fw = Protobuf::FastWriter.new(stack_buf.to_unsafe, 2048, false)
+        begin
+          action.encode_to(Protobuf::FastWriterRef.new(pointerof(fw)))
+          stream_rpc_map(PATH_DO_ACTION, fw.to_slice, headers) do |resp_bytes|
+            ActionResult.from_proto(resp_bytes)
+          end
+        ensure
+          fw.free
+        end
       end
 
       # Executes `DoGet` and returns the raw decoded `FlightData` messages
@@ -1395,7 +1448,14 @@ module Arrow
         known_schema : Arrow::Schema? = nil,
       ) : Arrow::BatchStream
         sid, receiver = begin
-          open_stream_and_send(PATH_DO_GET, ticket.to_proto, headers)
+          stack_buf = uninitialized StaticArray(UInt8, 1024)
+          fw = Protobuf::FastWriter.new(stack_buf.to_unsafe, 1024, false)
+          begin
+            ticket.encode_to(Protobuf::FastWriterRef.new(pointerof(fw)))
+            open_stream_and_send(PATH_DO_GET, fw.to_slice, headers)
+          ensure
+            fw.free
+          end
         rescue ex
           on_close.try(&.call)
           raise ex
@@ -1639,6 +1699,87 @@ module Arrow
         @streams_mutex.synchronize { @streams.delete(sid) }
         @writer.finish_stream(sid)
         receiver.cancel_and_drain
+      end
+
+      private def unary_rpc(
+        path : String,
+        req_proto : Bytes,
+        extra_headers : Hash(String, String)? = nil,
+        & : Bytes -> T
+      ) : T forall T
+        sid, receiver = open_stream_and_send(path, req_proto, extra_headers)
+        begin
+          result : T? = nil
+          got_result = false
+          loop do
+            ev = receiver.receive?(@read_timeout)
+            case ev
+            when H2Grpc::PooledMessage
+              begin
+                unless got_result
+                  result = yield ev.bytes
+                  got_result = true
+                end
+              ensure
+                ev.release
+              end
+            when StreamTrailer
+              finish_stream_local(sid)
+              unless ev.status == "0"
+                raise Error.new("Flight RPC #{path} failed (grpc-status=#{ev.status}): #{ev.message}")
+              end
+              raise Error.new("Flight unary RPC #{path} returned no response message") unless got_result
+              return result.as(T)
+            when Exception
+              finish_stream_local(sid)
+              raise ev
+            else
+              finish_stream_local(sid)
+              raise Error.new("Flight server closed connection unexpectedly during #{path}")
+            end
+          end
+        rescue ex
+          cancel_stream(sid, receiver)
+          raise ex
+        end
+      end
+
+      private def stream_rpc_map(
+        path : String,
+        req_proto : Bytes,
+        extra_headers : Hash(String, String)? = nil,
+        & : Bytes -> T
+      ) : Array(T) forall T
+        sid, receiver = open_stream_and_send(path, req_proto, extra_headers)
+        begin
+          results = [] of T
+          loop do
+            ev = receiver.receive?(@read_timeout)
+            case ev
+            when H2Grpc::PooledMessage
+              begin
+                results << yield ev.bytes
+              ensure
+                ev.release
+              end
+            when StreamTrailer
+              finish_stream_local(sid)
+              unless ev.status == "0"
+                raise Error.new("Flight RPC #{path} failed (grpc-status=#{ev.status}): #{ev.message}")
+              end
+              return results
+            when Exception
+              finish_stream_local(sid)
+              raise ev
+            else
+              finish_stream_local(sid)
+              raise Error.new("Flight server closed connection unexpectedly during #{path}")
+            end
+          end
+        rescue ex
+          cancel_stream(sid, receiver)
+          raise ex
+        end
       end
 
       private def unary_or_server_stream(
