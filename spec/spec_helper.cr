@@ -1,3 +1,4 @@
+require "compress/gzip"
 require "spec"
 require "../src/arrow-flight"
 

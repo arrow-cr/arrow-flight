@@ -1,4 +1,5 @@
-require "compress/gzip"
+require "deflate"
+require "zstd"
 require "socket"
 require "sync"
 require "arrow-buffer"
@@ -67,53 +68,7 @@ module Arrow
       class ProtocolError < Error
       end
 
-      # Native libzstd bindings for gRPC `zstd` message compression/decompression.
-      @[Link("zstd", pkg_config: "libzstd")]
-      lib LibZstd
-        struct InBuffer
-          src : Void*
-          size : LibC::SizeT
-          pos : LibC::SizeT
-        end
-
-        struct OutBuffer
-          dst : Void*
-          size : LibC::SizeT
-          pos : LibC::SizeT
-        end
-
-        fun create_cctx = ZSTD_createCCtx : Void*
-        fun free_cctx = ZSTD_freeCCtx(cctx : Void*) : LibC::SizeT
-        fun compress_cctx = ZSTD_compressCCtx(
-          cctx : Void*,
-          dst : Void*,
-          dst_capacity : LibC::SizeT,
-          src : Void*,
-          src_size : LibC::SizeT,
-          compression_level : LibC::Int,
-        ) : LibC::SizeT
-        fun compress = ZSTD_compress(
-          dst : Void*,
-          dst_capacity : LibC::SizeT,
-          src : Void*,
-          src_size : LibC::SizeT,
-          compression_level : LibC::Int,
-        ) : LibC::SizeT
-        fun compress_bound = ZSTD_compressBound(src_size : LibC::SizeT) : LibC::SizeT
-        fun is_error = ZSTD_isError(code : LibC::SizeT) : LibC::UInt
-        fun get_error_name = ZSTD_getErrorName(code : LibC::SizeT) : LibC::Char*
-        fun create_dstream = ZSTD_createDStream : Void*
-        fun free_dstream = ZSTD_freeDStream(zds : Void*) : LibC::SizeT
-        fun init_dstream = ZSTD_initDStream(zds : Void*) : LibC::SizeT
-        fun decompress_stream = ZSTD_decompressStream(
-          zds : Void*,
-          output : Void*,
-          input : Void*,
-        ) : LibC::SizeT
-        fun get_frame_content_size = ZSTD_getFrameContentSize(src : Void*, src_size : LibC::SizeT) : UInt64
-      end
-
-      # Minimal zlib reset binding (zlib is already linked via `compress/gzip`).
+      # Minimal zlib reset binding (zlib is already linked via `deflate`).
       @[Link("z")]
       lib LibZReset
         fun inflate_reset = inflateReset(stream : LibZ::ZStream*) : LibZ::Error
@@ -356,71 +311,25 @@ module Arrow
         end
       end
 
-      # Bounded Zstd compression/decompression helper preventing decompression bombs.
+      # Bounded Zstd compression/decompression helper delegating context pooling
+      # to `::Zstd` while strictly enforcing `max_decompressed_bytes`.
       module Zstd
         extend self
 
-        CONTENTSIZE_UNKNOWN = UInt64::MAX
-        CONTENTSIZE_ERROR   = UInt64::MAX - 1_u64
-        MAX_POOLED_DSTREAMS = 16
-        MAX_POOLED_CCTXS    = 16
-
-        @@dstream_mutex = Sync::Mutex.new
-        @@dstreams = Array(Void*).new(MAX_POOLED_DSTREAMS)
-        @@cctx_mutex = Sync::Mutex.new
-        @@cctxs = Array(Void*).new(MAX_POOLED_CCTXS)
+        CONTENTSIZE_UNKNOWN = ::LibZstd::CONTENTSIZE_UNKNOWN
+        CONTENTSIZE_ERROR   = ::LibZstd::CONTENTSIZE_ERROR
 
         def compress_into(src : Bytes, buf : NativeByteBuffer, level : Int32 = 3) : Nil
-          bound = LibZstd.compress_bound(src.size.to_u64).to_i32
+          bound = ::Zstd.compress_bound(src.size)
           dst = buf.writable_slice(bound)
-          cctx = checkout_cctx
-          reusable = false
-          begin
-            res = LibZstd.compress_cctx(
-              cctx,
-              dst.to_unsafe.as(Void*),
-              bound.to_u64,
-              src.to_unsafe.as(Void*),
-              src.size.to_u64,
-              level
-            )
-            if LibZstd.is_error(res) != 0
-              msg = String.new(LibZstd.get_error_name(res))
-              raise Error.new("Zstd compression failed: #{msg}")
-            end
-            reusable = true
-            buf.advance(res.to_i32)
-          ensure
-            checkin_cctx(cctx, reusable)
-          end
-        end
-
-        private def checkout_cctx : Void*
-          cctx = @@cctx_mutex.synchronize { @@cctxs.pop? }
-          unless cctx
-            cctx = LibZstd.create_cctx
-            raise Error.new("Failed to create ZSTD_CCtx") if cctx.null?
-          end
-          cctx
-        end
-
-        private def checkin_cctx(cctx : Void*, reusable : Bool) : Nil
-          if reusable
-            pooled = @@cctx_mutex.synchronize do
-              if @@cctxs.size < MAX_POOLED_CCTXS
-                @@cctxs << cctx
-                true
-              else
-                false
-              end
-            end
-            return if pooled
-          end
-          LibZstd.free_cctx(cctx)
+          written = ::Zstd.compress_into(src.to_unsafe, src.size, dst.to_unsafe, bound, level)
+          buf.advance(written)
+        rescue ex : ::Zstd::Error
+          raise Error.new(ex.message)
         end
 
         def with_compressed(src : Bytes, level : Int32 = 3, & : Bytes -> T) : T forall T
-          bound = LibZstd.compress_bound(src.size.to_u64).to_i32
+          bound = ::Zstd.compress_bound(src.size)
           BufferPool.with_buffer(bound) do |buf|
             compress_into(src, buf, level)
             yield buf.to_slice
@@ -428,9 +337,9 @@ module Arrow
         end
 
         def compress(src : Bytes, level : Int32 = 3) : Bytes
-          with_compressed(src, level) do |s|
-            copy_gc(s)
-          end
+          ::Zstd.compress(src, level)
+        rescue ex : ::Zstd::Error
+          raise Error.new(ex.message)
         end
 
         def decompress_into(
@@ -441,7 +350,7 @@ module Arrow
           return if src.empty?
 
           # Fast-reject frames whose declared content size already exceeds limit.
-          declared = LibZstd.get_frame_content_size(src.to_unsafe.as(Void*), src.size.to_u64)
+          declared = ::LibZstd.get_frame_content_size(src.to_unsafe.as(Void*), LibC::SizeT.new(src.size))
           if declared == CONTENTSIZE_ERROR
             raise Error.new("Invalid zstd compressed frame header")
           elsif declared != CONTENTSIZE_UNKNOWN
@@ -455,10 +364,14 @@ module Arrow
             end
           end
 
-          dstream = checkout_dstream
+          dctx = begin
+            ::Zstd.acquire_dctx
+          rescue ex : ::Zstd::Error
+            raise Error.new(ex.message)
+          end
           reusable = false
           begin
-            in_buf = LibZstd::InBuffer.new(
+            in_buf = ::LibZstd::InBuffer.new(
               src: src.to_unsafe.as(Void*),
               size: LibC::SizeT.new(src.size),
               pos: LibC::SizeT.new(0),
@@ -473,14 +386,14 @@ module Arrow
               if rem < chunk_cap.to_i64
                 chunk_cap = Math.max(1, rem.to_i32)
               end
-              out_buf = LibZstd::OutBuffer.new(
+              out_buf = ::LibZstd::OutBuffer.new(
                 dst: out_slice.to_unsafe.as(Void*),
                 size: LibC::SizeT.new(chunk_cap),
                 pos: LibC::SizeT.new(0),
               )
-              ret = LibZstd.decompress_stream(dstream, pointerof(out_buf).as(Void*), pointerof(in_buf).as(Void*))
-              if LibZstd.is_error(ret) != 0
-                raise Error.new("Zstd decompression failed: #{String.new(LibZstd.get_error_name(ret))}")
+              ret = ::LibZstd.decompress_stream(dctx, pointerof(out_buf), pointerof(in_buf))
+              if ::LibZstd.is_error(ret) != 0_u32
+                raise Error.new("Zstd decompression failed: #{String.new(::LibZstd.get_error_name(ret))}")
               end
               last_ret = ret
               produced = out_buf.pos.to_i64
@@ -503,14 +416,14 @@ module Arrow
               if rem < chunk_cap.to_i64
                 chunk_cap = Math.max(1, rem.to_i32)
               end
-              out_buf = LibZstd::OutBuffer.new(
+              out_buf = ::LibZstd::OutBuffer.new(
                 dst: out_slice.to_unsafe.as(Void*),
                 size: LibC::SizeT.new(chunk_cap),
                 pos: LibC::SizeT.new(0),
               )
-              ret = LibZstd.decompress_stream(dstream, pointerof(out_buf).as(Void*), pointerof(in_buf).as(Void*))
-              if LibZstd.is_error(ret) != 0
-                raise Error.new("Zstd decompression failed: #{String.new(LibZstd.get_error_name(ret))}")
+              ret = ::LibZstd.decompress_stream(dctx, pointerof(out_buf), pointerof(in_buf))
+              if ::LibZstd.is_error(ret) != 0_u32
+                raise Error.new("Zstd decompression failed: #{String.new(::LibZstd.get_error_name(ret))}")
               end
               produced = out_buf.pos.to_i64
               if produced > 0
@@ -530,7 +443,11 @@ module Arrow
             raise Error.new("Truncated zstd frame in gRPC message") if last_ret != 0
             reusable = true
           ensure
-            checkin_dstream(dstream, reusable)
+            if reusable
+              ::Zstd.release_dctx(dctx)
+            else
+              ::LibZstd.free_dctx(dctx)
+            end
           end
         end
 
@@ -551,35 +468,6 @@ module Arrow
           with_decompressed(src, max_decompressed_bytes) { |s| copy_gc(s) }
         end
 
-        private def checkout_dstream : Void*
-          dstream = @@dstream_mutex.synchronize { @@dstreams.pop? }
-          unless dstream
-            dstream = LibZstd.create_dstream
-            raise Error.new("Failed to create ZSTD_DStream") if dstream.null?
-          end
-          init_rc = LibZstd.init_dstream(dstream)
-          if LibZstd.is_error(init_rc) != 0
-            LibZstd.free_dstream(dstream)
-            raise Error.new("Zstd init failed: #{String.new(LibZstd.get_error_name(init_rc))}")
-          end
-          dstream
-        end
-
-        private def checkin_dstream(dstream : Void*, reusable : Bool) : Nil
-          if reusable
-            pooled = @@dstream_mutex.synchronize do
-              if @@dstreams.size < MAX_POOLED_DSTREAMS
-                @@dstreams << dstream
-                true
-              else
-                false
-              end
-            end
-            return if pooled
-          end
-          LibZstd.free_dstream(dstream)
-        end
-
         @[AlwaysInline]
         private def copy_gc(slice : Bytes) : Bytes
           return Bytes.empty if slice.empty?
@@ -590,8 +478,9 @@ module Arrow
       end
 
       # Bounded Gzip compression/decompression helper preventing zip bombs.
-      # Uses pooled off-GC `LibZ::ZStream` contexts and `NativeByteBuffer`s to avoid
-      # Crystal stdlib's per-call `GC.malloc` inside zlib.
+      # Delegates Gzip compression to pooled `::Deflate::ScratchPool` while
+      # keeping bounded incremental streaming inflate for `max_decompressed_bytes`
+      # and multi-member RFC 1952 gRPC payloads.
       module Gzip
         extend self
 
@@ -599,50 +488,27 @@ module Arrow
 
         @@inflate_mutex = Sync::Mutex.new
         @@inflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_STREAMS)
-        @@deflate_mutex = Sync::Mutex.new
-        @@deflates = Array(Pointer(LibZ::ZStream)).new(MAX_POOLED_STREAMS)
 
         def compress_into(src : Bytes, buf : NativeByteBuffer) : Nil
-          stream = checkout_deflate
-          reusable = false
-          begin
-            stream.value.next_in = src.empty? ? Pointer(UInt8).null : src.to_unsafe
-            stream.value.avail_in = src.size.to_u32
-
-            loop do
-              out_slice = buf.writable_slice(16_384)
-              chunk_cap = out_slice.size
-              stream.value.next_out = out_slice.to_unsafe
-              stream.value.avail_out = chunk_cap.to_u32
-
-              ret = LibZ.deflate(stream, LibZ::Flush::FINISH)
-              produced = chunk_cap - stream.value.avail_out.to_i32
-              buf.advance(produced) if produced > 0
-
-              case ret
-              when LibZ::Error::STREAM_END
-                reusable = true
-                break
-              when LibZ::Error::OK, LibZ::Error::BUF_ERROR
-                # Needs more output space
-              else
-                raise Error.new("Gzip compression failed: #{ret}")
-              end
-            end
-          ensure
-            checkin_deflate(stream, reusable)
+          ::Deflate::ScratchPool.with_scratch do |sc|
+            buf.write(sc.compress_gzip(src, level: -1))
           end
+        rescue ex : ::Deflate::Error
+          raise Error.new(ex.message)
         end
 
         def with_compressed(src : Bytes, & : Bytes -> T) : T forall T
-          BufferPool.with_buffer(Math.max(1024, src.size // 2 + 64)) do |buf|
-            compress_into(src, buf)
-            yield buf.to_slice
+          ::Deflate::ScratchPool.with_scratch do |sc|
+            yield sc.compress_gzip(src, level: -1)
           end
+        rescue ex : ::Deflate::Error
+          raise Error.new(ex.message)
         end
 
         def compress(src : Bytes) : Bytes
-          with_compressed(src) { |s| copy_gc(s) }
+          ::Deflate.compress_gzip(src, level: -1)
+        rescue ex : ::Deflate::Error
+          raise Error.new(ex.message)
         end
 
         def decompress_into(
@@ -757,51 +623,6 @@ module Arrow
             return if pooled
           end
           LibZ.inflateEnd(stream)
-          LibC.free(stream.as(Void*))
-        end
-
-        private def checkout_deflate : Pointer(LibZ::ZStream)
-          ptr = @@deflate_mutex.synchronize { @@deflates.pop? }
-          if ptr
-            ret = LibZ.deflateReset(ptr)
-            return ptr if ret.ok?
-            LibZ.deflateEnd(ptr)
-            LibC.free(ptr.as(Void*))
-          end
-          raw = LibC.malloc(LibC::SizeT.new(sizeof(LibZ::ZStream)))
-          raise Error.new("Failed to allocate zlib deflate stream") if raw.null?
-          Intrinsics.memset(raw, 0_u8, sizeof(LibZ::ZStream).to_u64, false)
-          stream = raw.as(Pointer(LibZ::ZStream))
-          ret = LibZ.deflateInit2(
-            stream,
-            -1,
-            LibZ::Z_DEFLATED,
-            LibZ::MAX_BITS + 16,
-            LibZ::DEF_MEM_LEVEL,
-            0,
-            LibZ.zlibVersion,
-            sizeof(LibZ::ZStream),
-          )
-          unless ret.ok?
-            LibC.free(stream.as(Void*))
-            raise Error.new("zlib deflateInit2 failed: #{ret}")
-          end
-          stream
-        end
-
-        private def checkin_deflate(stream : Pointer(LibZ::ZStream), reusable : Bool) : Nil
-          if reusable
-            pooled = @@deflate_mutex.synchronize do
-              if @@deflates.size < MAX_POOLED_STREAMS
-                @@deflates << stream
-                true
-              else
-                false
-              end
-            end
-            return if pooled
-          end
-          LibZ.deflateEnd(stream)
           LibC.free(stream.as(Void*))
         end
 
@@ -2497,7 +2318,7 @@ module Arrow
               raise ex
             end
           when "zstd"
-            bound = LibZstd.compress_bound(proto_bytes.size.to_u64).to_i32
+            bound = ::Zstd.compress_bound(proto_bytes.size)
             buf = BufferPool.checkout(bound)
             begin
               Zstd.compress_into(proto_bytes, buf)
