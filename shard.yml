@@ -1,6 +1,5 @@
 name: arrow-flight
-version: 0.1.0
-
+version: 1.0.0
 authors:
   - Stephen Belanger
 
@@ -22,6 +21,10 @@ dependencies:
   zstd:
     github: compress-cr/zstd
     branch: main
+
+homepage: https://github.com/arrow-cr/arrow-flight
+repository: https://github.com/arrow-cr/arrow-flight
+documentation: https://arrow-cr.github.io/arrow-flight
 
 crystal: '>= 1.22.0'
 license: MIT
