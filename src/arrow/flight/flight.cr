@@ -6,6 +6,25 @@ require "./protobuf"
 require "./h2_grpc"
 
 module Arrow
+  # Pure-Crystal Apache Arrow Flight RPC server, multiplexed HTTP/2 gRPC client,
+  # connection pool, and `Flight.proto` wire codec.
+  #
+  # ```
+  # require "arrow-flight"
+  #
+  # client = Arrow::Flight::FlightClient.connect("127.0.0.1", 8815)
+  # begin
+  #   info = client.get_flight_info(Arrow::Flight::FlightDescriptor.for_path(["sales"]))
+  #   stream = client.do_get(info.endpoints[0].ticket)
+  #   begin
+  #     stream.each_batch { |batch| batch.release }
+  #   ensure
+  #     stream.close
+  #   end
+  # ensure
+  #   client.close
+  # end
+  # ```
   module Flight
     # Official Apache Arrow Flight gRPC method paths.
     PATH_HANDSHAKE       = "/arrow.flight.protocol.FlightService/Handshake"
@@ -252,17 +271,30 @@ module Arrow
     end
 
     # Extensible Arrow Flight service handler contract.
+    #
+    # Include this module in a service class and pass an instance to `FlightServer.new`.
     module FlightService
+      # Returns `FlightInfo` (schema and endpoints) describing how to fetch `descriptor`.
       abstract def get_flight_info(descriptor : FlightDescriptor) : FlightInfo
+
+      # Lists available flights matching `criteria`.
       abstract def list_flights(criteria : Criteria) : Array(FlightInfo)
+
+      # Streams record batches for `ticket` back to the client.
       abstract def do_get(ticket : Ticket) : Arrow::BatchStream
+
+      # Receives a client-uploaded stream of record batches for `descriptor`.
+      # Implementations take ownership of `batches` and must release them.
       abstract def do_put(
         descriptor : FlightDescriptor,
         schema : Arrow::Schema,
         batches : Array(Arrow::RecordBatch),
       ) : PutResult
+
+      # Executes a custom server action and returns zero or more `ActionResult` payloads.
       abstract def do_action(action : Action) : Array(ActionResult)
 
+      # Returns the serialized Arrow IPC schema for `descriptor` (defaults to `get_flight_info`).
       def get_schema(descriptor : FlightDescriptor) : SchemaResult
         SchemaResult.new(get_flight_info(descriptor).schema_bytes)
       end
@@ -271,6 +303,12 @@ module Arrow
     # Multi-fiber concurrent HTTP/2 (h2c & h2/TLS/mTLS) gRPC Arrow Flight server
     # with RFC 7540 connection & per-stream flow control, SETTINGS enforcement,
     # zstd/gzip compression, bounded message sizes, timeouts, and auth interceptors.
+    #
+    # ```
+    # server = Arrow::Flight::FlightServer.new(my_service, host: "127.0.0.1", port: 8815)
+    # server.start
+    # puts "Listening on #{server.uri}"
+    # ```
     class FlightServer
       getter service : FlightService
       getter pool : Arrow::MemoryPool
@@ -327,6 +365,7 @@ module Arrow
         @port = @server.local_address.port
       end
 
+      # Returns the server's `grpc://` or `grpc+tls://` URI.
       def uri : String
         scheme = @tls_context ? "grpc+tls" : "grpc"
         "#{scheme}://#{@host}:#{@port}"
@@ -352,6 +391,7 @@ module Arrow
         @exec_ctx.spawn { handle_connection(socket) }
       end
 
+      # Stops accepting new connections and closes all active client sockets.
       def stop : Nil
         return unless @running.swap(false)
         @server.close rescue nil
@@ -1247,6 +1287,17 @@ module Arrow
       @stream_channel_capacity : Int32
       @cached_req_headers = {} of String => Bytes
 
+      # Opens a multiplexed HTTP/2 gRPC connection to an Arrow Flight server at `host:port`.
+      #
+      # ```
+      # client = Arrow::Flight::FlightClient.connect("127.0.0.1", 8815, auth_token: "secret")
+      # begin
+      #   flights = client.list_flights
+      #   puts "Found #{flights.size} flights"
+      # ensure
+      #   client.close
+      # end
+      # ```
       def self.connect(
         host : String,
         port : Int32,
@@ -1354,6 +1405,7 @@ module Arrow
         !@closed.get && !@writer.closed?
       end
 
+      # Requests `FlightInfo` (schema and endpoints) for `descriptor` via `GetFlightInfo`.
       def get_flight_info(
         descriptor : FlightDescriptor,
         headers : Hash(String, String)? = nil,
@@ -1370,6 +1422,7 @@ module Arrow
         end
       end
 
+      # Requests only the serialized schema for `descriptor` via `GetSchema`.
       def get_schema(
         descriptor : FlightDescriptor,
         headers : Hash(String, String)? = nil,
@@ -1386,6 +1439,7 @@ module Arrow
         end
       end
 
+      # Lists available flights matching `criteria` via `ListFlights`.
       def list_flights(
         criteria : Criteria = Criteria.new,
         headers : Hash(String, String)? = nil,
@@ -1402,6 +1456,7 @@ module Arrow
         end
       end
 
+      # Invokes a server action via `DoAction` and returns all streamed `ActionResult`s.
       def do_action(
         action : Action,
         headers : Hash(String, String)? = nil,
@@ -1440,6 +1495,7 @@ module Arrow
         do_get(ticket, pool, headers: headers, on_close: on_close, known_schema: known_schema)
       end
 
+      # Executes `DoGet` for `ticket` and returns an incremental `Arrow::BatchStream`.
       def do_get(
         ticket : Ticket,
         pool : Arrow::MemoryPool = Arrow::MemoryPool.default,
@@ -2081,6 +2137,19 @@ module Arrow
     # existing connections for that endpoint are at `max_streams_per_conn` (up to
     # `max_per_endpoint`), with transparent single-retry reconnect on broken sockets
     # and idle eviction after `idle_timeout`.
+    #
+    # ```
+    # pool = Arrow::Flight::FlightClientPool.new(max_per_endpoint: 4)
+    # begin
+    #   info = pool.with_client("127.0.0.1", 8815) do |client|
+    #     client.get_flight_info(Arrow::Flight::FlightDescriptor.for_path(["sales"]))
+    #   end
+    #   stream = pool.do_get("127.0.0.1", 8815, info.endpoints[0].ticket)
+    #   stream.each_batch { |b| b.release }
+    # ensure
+    #   pool.close
+    # end
+    # ```
     class FlightClientPool
       DEFAULT_MAX_STREAMS_PER_CONN = 64
 
@@ -2276,6 +2345,7 @@ module Arrow
         do_get(host, port, ticket, pool, headers: headers)
       end
 
+      # Executes `DoGet` for `ticket` and returns an incremental `Arrow::BatchStream`.
       def do_get(
         host : String,
         port : Int32,

@@ -1569,15 +1569,14 @@ module Arrow
       end
     end
 
-    # ------------------------------------------------------------------
-    # Official Apache Arrow Flight.proto Data Structures
-    # ------------------------------------------------------------------
+    # Discriminator for `FlightDescriptor` (`Unknown`, `Path`, or `Cmd`).
     enum DescriptorType : Int32
       Unknown = 0
       Path    = 1
       Cmd     = 2
     end
 
+    # Result status returned by `CancelFlightInfoResult`.
     enum CancelStatus : Int32
       Unspecified    = 0
       Cancelled      = 1
@@ -1585,6 +1584,12 @@ module Arrow
       NotCancellable = 3
     end
 
+    # Official `Flight.proto` `FlightDescriptor` identifying a dataset by command (`Cmd`) or path (`Path`).
+    #
+    # ```
+    # desc = Arrow::Flight::FlightDescriptor.for_command("SELECT 1")
+    # path_desc = Arrow::Flight::FlightDescriptor.for_path(["catalog", "table"])
+    # ```
     struct FlightDescriptor
       getter type : DescriptorType
       getter cmd : Bytes
@@ -1631,6 +1636,11 @@ module Arrow
       end
     end
 
+    # Opaque server-issued token passed to `DoGet` to retrieve a specific stream of data.
+    #
+    # ```
+    # ticket = Arrow::Flight::Ticket.new("partition-0")
+    # ```
     struct Ticket
       getter ticket : Bytes
 
@@ -1662,6 +1672,7 @@ module Arrow
       end
     end
 
+    # URI endpoint location advertised inside a `FlightEndpoint`.
     struct Location
       getter uri : String
 
@@ -1689,6 +1700,7 @@ module Arrow
       end
     end
 
+    # Single readable partition of a `FlightInfo`, pairing a `Ticket` with zero or more `Location` URIs.
     struct FlightEndpoint
       getter ticket : Ticket
       getter locations : Array(Location)
@@ -1738,6 +1750,8 @@ module Arrow
       end
     end
 
+    # Flight execution metadata returned by `GetFlightInfo` and `ListFlights`,
+    # containing the Arrow IPC schema, descriptor, endpoints, and optional row/byte estimates.
     struct FlightInfo
       getter schema_bytes : Bytes
       getter descriptor : FlightDescriptor
@@ -1802,6 +1816,7 @@ module Arrow
       end
     end
 
+    # Serialized Arrow IPC schema wrapper returned by `GetSchema`.
     struct SchemaResult
       getter schema : Bytes
 
@@ -1829,6 +1844,7 @@ module Arrow
       end
     end
 
+    # Client message sent during a Flight `Handshake` RPC.
     struct HandshakeRequest
       getter protocol_version : UInt64
       getter payload : Bytes
@@ -1863,6 +1879,7 @@ module Arrow
       end
     end
 
+    # Server reply sent during a Flight `Handshake` RPC.
     struct HandshakeResponse
       getter protocol_version : UInt64
       getter payload : Bytes
@@ -1932,6 +1949,7 @@ module Arrow
       end
     end
 
+    # Describes a supported server action returned by `ListActions`.
     struct ActionType
       getter type : String
       getter description : String
@@ -1966,6 +1984,7 @@ module Arrow
       end
     end
 
+    # Request payload for the `CancelFlightInfo` action.
     struct CancelFlightInfoRequest
       getter info : FlightInfo
 
@@ -1993,6 +2012,7 @@ module Arrow
       end
     end
 
+    # Result payload returned by the `CancelFlightInfo` action.
     struct CancelFlightInfoResult
       getter status : CancelStatus
 
@@ -2020,6 +2040,7 @@ module Arrow
       end
     end
 
+    # Single Arrow IPC message frame exchanged during `DoGet`, `DoPut`, and `DoExchange`.
     struct FlightData
       getter descriptor : FlightDescriptor?
       getter data_header : Bytes
@@ -2070,6 +2091,7 @@ module Arrow
       end
     end
 
+    # Server acknowledgement payload returned during `DoPut`.
     struct PutResult
       getter app_metadata : Bytes
 
@@ -2097,6 +2119,7 @@ module Arrow
       end
     end
 
+    # Opaque filter expression passed to `ListFlights`.
     struct Criteria
       getter expression : Bytes
 
@@ -2124,6 +2147,7 @@ module Arrow
       end
     end
 
+    # Action request (type name + opaque body) sent to `DoAction`.
     struct Action
       getter type : String
       getter body : Bytes
@@ -2158,6 +2182,7 @@ module Arrow
       end
     end
 
+    # Opaque result payload returned from `DoAction`.
     struct ActionResult
       getter body : Bytes
 
@@ -2185,6 +2210,7 @@ module Arrow
       end
     end
 
+    # Empty Protobuf message placeholder (`arrow.flight.protocol.Empty`).
     struct Empty
       def encode_to(w : Protobuf::FastWriterRef) : Nil
       end

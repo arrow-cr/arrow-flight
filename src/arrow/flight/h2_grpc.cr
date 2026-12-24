@@ -59,16 +59,19 @@ module Arrow
       DEFAULT_MAX_MESSAGE_BYTES      = 64 * 1024 * 1024
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
+      # Raised when an inbound HTTP/2 frame exceeds `max_frame_size`.
       class FrameSizeError < Error
       end
 
+      # Raised when HTTP/2 connection or stream flow-control windows are violated or exhausted.
       class FlowControlError < Error
       end
 
+      # Raised on malformed HTTP/2, HPACK, or gRPC wire frames.
       class ProtocolError < Error
       end
 
-      # Minimal zlib reset binding (zlib is linked via stdlib `compress/gzip`).
+      # :nodoc:
       @[Link("z")]
       lib LibZReset
         fun inflate_reset = inflateReset(stream : LibZ::ZStream*) : LibZ::Error
