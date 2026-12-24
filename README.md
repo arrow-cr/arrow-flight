@@ -29,7 +29,7 @@ Add this to your application's `shard.yml`:
 dependencies:
   arrow-flight:
     github: arrow-cr/arrow-flight
-    branch: main
+    version: ~> 1.0.0
 ```
 
 Then run `shards install`.
