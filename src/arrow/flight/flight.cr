@@ -5,6 +5,7 @@ require "arrow-ipc"
 require "./protobuf"
 require "./h2_grpc"
 
+# Apache Arrow columnar data platform for Crystal.
 module Arrow
   # Pure-Crystal Apache Arrow Flight RPC server, multiplexed HTTP/2 gRPC client,
   # connection pool, and `Flight.proto` wire codec.
@@ -26,22 +27,39 @@ module Arrow
   # end
   # ```
   module Flight
-    # Official Apache Arrow Flight gRPC method paths.
-    PATH_HANDSHAKE       = "/arrow.flight.protocol.FlightService/Handshake"
+    # Official Apache Arrow Flight gRPC method path for `Handshake`.
+    PATH_HANDSHAKE = "/arrow.flight.protocol.FlightService/Handshake"
+    # Official Apache Arrow Flight gRPC method path for `GetFlightInfo`.
     PATH_GET_FLIGHT_INFO = "/arrow.flight.protocol.FlightService/GetFlightInfo"
-    PATH_GET_SCHEMA      = "/arrow.flight.protocol.FlightService/GetSchema"
-    PATH_LIST_FLIGHTS    = "/arrow.flight.protocol.FlightService/ListFlights"
-    PATH_DO_GET          = "/arrow.flight.protocol.FlightService/DoGet"
-    PATH_DO_PUT          = "/arrow.flight.protocol.FlightService/DoPut"
-    PATH_DO_ACTION       = "/arrow.flight.protocol.FlightService/DoAction"
+    # Official Apache Arrow Flight gRPC method path for `GetSchema`.
+    PATH_GET_SCHEMA = "/arrow.flight.protocol.FlightService/GetSchema"
+    # Official Apache Arrow Flight gRPC method path for `ListFlights`.
+    PATH_LIST_FLIGHTS = "/arrow.flight.protocol.FlightService/ListFlights"
+    # Official Apache Arrow Flight gRPC method path for `DoGet`.
+    PATH_DO_GET = "/arrow.flight.protocol.FlightService/DoGet"
+    # Official Apache Arrow Flight gRPC method path for `DoPut`.
+    PATH_DO_PUT = "/arrow.flight.protocol.FlightService/DoPut"
+    # Official Apache Arrow Flight gRPC method path for `DoAction`.
+    PATH_DO_ACTION = "/arrow.flight.protocol.FlightService/DoAction"
 
     # Authenticated caller context returned by `FlightServer`'s `auth_context_handler`.
+    #
+    # ```
+    # if auth = Arrow::Flight::AuthContext.current
+    #   puts "Caller: #{auth.principal} (roles=#{auth.roles})"
+    # end
+    # ```
     struct AuthContext
+      # Authenticated principal identifier (username, subject, or API key ID).
       getter principal : String
+      # Optional tenant identifier associated with the caller.
       getter tenant_id : String?
+      # Role names granted to the caller.
       getter roles : Array(String)
+      # Arbitrary string metadata attached by the auth handler.
       getter metadata : Hash(String, String)
 
+      # Creates an `AuthContext` for `principal` with optional `tenant_id`, `roles`, and `metadata`.
       def initialize(
         @principal : String,
         @tenant_id : String? = nil,
@@ -50,6 +68,7 @@ module Arrow
       )
       end
 
+      # Returns the `AuthContext` bound to the current RPC fiber, or `nil` if unauthenticated.
       def self.current : AuthContext?
         RequestContext.current.try(&.auth)
       end
@@ -57,14 +76,25 @@ module Arrow
 
     # Per-RPC fiber-local request context carrying HTTP/2 headers, optional
     # `AuthContext`, and a cooperative `CancellationToken` tied to `RST_STREAM`.
+    #
+    # ```
+    # if ctx = Arrow::Flight::RequestContext.current
+    #   ctx.cancellation.check!
+    #   puts ctx.tenant_id
+    # end
+    # ```
     class RequestContext
+      # Lowercase HTTP/2 request headers received for this RPC.
       getter headers : Hash(String, String)
+      # Authenticated caller context, if an auth handler populated one.
       getter auth : AuthContext?
+      # Cooperative cancellation token triggered when the client resets the stream.
       getter cancellation : CancellationToken
 
       @@mutex = Sync::RWLock.new
       @@by_fiber = {} of UInt64 => RequestContext
 
+      # Creates a `RequestContext` with request `headers`, optional `auth`, and `cancellation` token.
       def initialize(
         @headers : Hash(String, String) = {} of String => String,
         @auth : AuthContext? = nil,
@@ -72,15 +102,18 @@ module Arrow
       )
       end
 
+      # Returns the tenant ID from `#auth`, falling back to the `x-tenant-id` header.
       def tenant_id : String?
         @auth.try(&.tenant_id) || @headers["x-tenant-id"]?
       end
 
+      # Returns the `RequestContext` bound to the current fiber, or `nil` outside an RPC.
       def self.current : RequestContext?
         fid = Fiber.current.object_id
         @@mutex.read { @@by_fiber[fid]? }
       end
 
+      # Binds `ctx` as the current fiber's `RequestContext` for the duration of the block.
       def self.with_current(ctx : RequestContext, &)
         fid = Fiber.current.object_id
         prev = @@mutex.write do
@@ -256,8 +289,11 @@ module Arrow
     # raw Flatbuffer `Message(Schema)` header (`FlightData.data_header`) so
     # repeated prepared statement executions avoid re-encoding the schema.
     module CachedFlightSchemaStream
+      # Returns a pre-encoded raw Flatbuffer `Message(Schema)` byte slice for
+      # `FlightData.data_header`, or `nil` to encode dynamically.
       abstract def cached_flight_schema_header : Bytes?
 
+      # Returns `true` when this stream is bounded and safe to drain inline.
       def bounded_flight_stream? : Bool
         false
       end
@@ -267,6 +303,7 @@ module Arrow
     # targets a fast, bounded, in-memory prepared query safe to execute inline
     # when no other RPCs are active on the connection.
     module FastInlineDoGetService
+      # Returns `true` if `ticket_proto` can be executed inline without spawning a worker fiber.
       abstract def fast_inline_bounded_ticket?(ticket_proto : Bytes) : Bool
     end
 
@@ -310,19 +347,33 @@ module Arrow
     # puts "Listening on #{server.uri}"
     # ```
     class FlightServer
+      # `FlightService` handler serving incoming RPCs.
       getter service : FlightService
+      # Memory pool used when decoding incoming Arrow batches.
       getter pool : Arrow::MemoryPool
+      # Bind host address (e.g. `"127.0.0.1"` or `"0.0.0.0"`).
       getter host : String
+      # Bound TCP listen port (resolved from ephemeral port `0` after binding).
       getter port : Int32
+      # Optional server TLS/mTLS context for `h2` over TLS.
       getter tls_context : OpenSSL::SSL::Context::Server?
+      # Maximum concurrent HTTP/2 streams advertised per connection.
       getter max_concurrent_streams : UInt32
+      # Maximum HTTP/2 frame payload size in bytes.
       getter max_frame_size : UInt32
+      # Initial HTTP/2 per-stream flow-control window size in bytes.
       getter initial_window : UInt32
+      # Maximum permitted compressed gRPC message size in bytes.
       getter max_message_bytes : Int32
+      # Maximum permitted decompressed gRPC message size in bytes.
       getter max_decompressed_bytes : Int32
+      # Optional socket read timeout per connection.
       getter read_timeout : Time::Span?
+      # Optional socket write timeout per connection.
       getter write_timeout : Time::Span?
+      # Optional idle connection timeout before closing an inactive client.
       getter idle_timeout : Time::Span?
+      # Optional response compression algorithm (`"gzip"`, `"zstd"`, or `nil`).
       getter compression : String?
 
       @server : TCPServer
@@ -334,10 +385,13 @@ module Arrow
       @active_sockets = Set(TCPSocket).new
       @total_connections = Atomic(Int64).new(0_i64)
 
+      # Returns the cumulative number of TCP connections accepted by this server.
       def total_connections : Int64
         @total_connections.get
       end
 
+      # Binds a new `FlightServer` on `host:port` dispatching to `service`.
+      # Call `#start` to begin accepting HTTP/2 gRPC connections.
       def initialize(
         @service : FlightService,
         @host : String = "127.0.0.1",
@@ -403,15 +457,18 @@ module Arrow
         sockets.each { |s| s.close rescue nil }
       end
 
+      # :nodoc:
       DEFAULT_RESP_HEADERS_BYTES = H2Grpc::Hpack.encode_headers([
         {":status", "200"},
         {"content-type", "application/grpc"},
         {"grpc-accept-encoding", "identity, gzip, zstd"},
       ])
+      # :nodoc:
       ERROR_RESP_HEADERS_BYTES = H2Grpc::Hpack.encode_headers([
         {":status", "200"},
         {"content-type", "application/grpc"},
       ])
+      # :nodoc:
       OK_TRAILERS_BYTES = H2Grpc::Hpack.encode_headers([
         {"grpc-status", "0"},
       ])
@@ -1265,13 +1322,21 @@ module Arrow
         end
       end
 
+      # Optional bearer authentication token sent in the `authorization` header.
       getter auth_token : String?
+      # Default custom HTTP/2 headers attached to every RPC request.
       getter headers : Hash(String, String)
+      # Optional request compression algorithm (`"gzip"`, `"zstd"`, or `nil`).
       getter compression : String?
+      # Optional per-stream read timeout.
       getter read_timeout : Time::Span?
+      # Maximum permitted compressed gRPC message size in bytes.
       getter max_message_bytes : Int32
+      # Maximum permitted decompressed gRPC message size in bytes.
       getter max_decompressed_bytes : Int32
+      # Maximum HTTP/2 frame payload size in bytes.
       getter max_frame_size : UInt32
+      # Initial HTTP/2 per-stream flow-control window size in bytes.
       getter initial_window : UInt32
 
       @io : IO
@@ -1363,6 +1428,8 @@ module Arrow
         end
       end
 
+      # Creates a `FlightClient` over an already-connected `io` transport, sends the
+      # HTTP/2 connection preface and SETTINGS frame, and spawns the background reader fiber.
       def initialize(
         @io : IO,
         @raw_socket : TCPSocket? = nil,
@@ -1397,10 +1464,12 @@ module Arrow
         start_reader_fiber
       end
 
+      # Returns `true` if this client connection has been closed.
       def closed? : Bool
         @closed.get
       end
 
+      # Returns `true` if this client connection is open and its HTTP/2 writer is healthy.
       def healthy? : Bool
         !@closed.get && !@writer.closed?
       end
@@ -1597,6 +1666,7 @@ module Arrow
         end
       end
 
+      # Sends an HTTP/2 `GOAWAY`, closes the underlying transport, and fails any active streams.
       def close : Nil
         return if @closed.swap(true)
         @writer.write_goaway(0_u32, H2Grpc::ERR_NO_ERROR) rescue nil
@@ -2151,6 +2221,7 @@ module Arrow
     # end
     # ```
     class FlightClientPool
+      # Default maximum concurrent HTTP/2 streams multiplexed onto a single pooled connection (`64`).
       DEFAULT_MAX_STREAMS_PER_CONN = 64
 
       private class PooledConnection
@@ -2168,15 +2239,25 @@ module Arrow
         end
       end
 
+      # Maximum number of pooled HTTP/2 connections maintained per `(host, port)` endpoint.
       getter max_per_endpoint : Int32
+      # Maximum concurrent HTTP/2 streams multiplexed on each pooled connection.
       getter max_streams_per_conn : Int32
+      # Duration after which idle pooled connections are eligible for eviction.
       getter idle_timeout : Time::Span
+      # Optional shared TLS client context used when dialing new connections.
       getter tls_context : OpenSSL::SSL::Context::Client?
+      # Optional bearer authentication token applied to pooled connections.
       getter auth_token : String?
+      # Default custom HTTP/2 headers applied to pooled connections.
       getter headers : Hash(String, String)
+      # Optional per-stream read timeout applied to pooled connections.
       getter read_timeout : Time::Span?
+      # Optional socket write timeout applied to pooled connections.
       getter write_timeout : Time::Span?
+      # Cooldown duration after a failed dial before retrying the same endpoint.
       getter dial_failure_backoff : Time::Span
+      # Optional request compression algorithm (`"gzip"`, `"zstd"`, or `nil`).
       getter compression : String?
 
       @mutex = Sync::Mutex.new
@@ -2185,6 +2266,8 @@ module Arrow
       @failed_dial_until = {} of String => Time::Instant
       @closed = Atomic(Bool).new(false)
 
+      # Creates a `FlightClientPool` with connection, stream-multiplexing, timeout,
+      # TLS, auth, and backoff settings.
       def initialize(
         @max_per_endpoint : Int32 = 8,
         @idle_timeout : Time::Span = 60.seconds,
@@ -2451,6 +2534,7 @@ module Arrow
         end
       end
 
+      # Closes all pooled `FlightClient` connections and prevents future checkouts.
       def close : Nil
         return if @closed.swap(true)
         all = [] of FlightClient

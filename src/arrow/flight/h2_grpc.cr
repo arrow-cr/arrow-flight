@@ -10,53 +10,94 @@ module Arrow
     # Pure-Crystal RFC 7540 HTTP/2 (h2c & h2 over TLS) + RFC 7541 HPACK + gRPC
     # length-prefixed wire framing used by `FlightServer` and `FlightClient`.
     module H2Grpc
+      # :nodoc:
       PREFACE = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_slice
 
-      FRAME_DATA          = 0x0_u8
-      FRAME_HEADERS       = 0x1_u8
-      FRAME_PRIORITY      = 0x2_u8
-      FRAME_RST_STREAM    = 0x3_u8
-      FRAME_SETTINGS      = 0x4_u8
-      FRAME_PING          = 0x6_u8
-      FRAME_GOAWAY        = 0x7_u8
+      # :nodoc:
+      FRAME_DATA = 0x0_u8
+      # :nodoc:
+      FRAME_HEADERS = 0x1_u8
+      # :nodoc:
+      FRAME_PRIORITY = 0x2_u8
+      # :nodoc:
+      FRAME_RST_STREAM = 0x3_u8
+      # :nodoc:
+      FRAME_SETTINGS = 0x4_u8
+      # :nodoc:
+      FRAME_PING = 0x6_u8
+      # :nodoc:
+      FRAME_GOAWAY = 0x7_u8
+      # :nodoc:
       FRAME_WINDOW_UPDATE = 0x8_u8
-      FRAME_CONTINUATION  = 0x9_u8
+      # :nodoc:
+      FRAME_CONTINUATION = 0x9_u8
 
-      FLAG_END_STREAM  =  0x1_u8
-      FLAG_ACK         =  0x1_u8
-      FLAG_END_HEADERS =  0x4_u8
-      FLAG_PADDED      =  0x8_u8
-      FLAG_PRIORITY    = 0x20_u8
+      # :nodoc:
+      FLAG_END_STREAM = 0x1_u8
+      # :nodoc:
+      FLAG_ACK = 0x1_u8
+      # :nodoc:
+      FLAG_END_HEADERS = 0x4_u8
+      # :nodoc:
+      FLAG_PADDED = 0x8_u8
+      # :nodoc:
+      FLAG_PRIORITY = 0x20_u8
 
-      SETTINGS_HEADER_TABLE_SIZE      = 0x1_u16
-      SETTINGS_ENABLE_PUSH            = 0x2_u16
+      # :nodoc:
+      SETTINGS_HEADER_TABLE_SIZE = 0x1_u16
+      # :nodoc:
+      SETTINGS_ENABLE_PUSH = 0x2_u16
+      # :nodoc:
       SETTINGS_MAX_CONCURRENT_STREAMS = 0x3_u16
-      SETTINGS_INITIAL_WINDOW         = 0x4_u16
-      SETTINGS_MAX_FRAME_SIZE         = 0x5_u16
-      SETTINGS_MAX_HEADER_LIST_SIZE   = 0x6_u16
+      # :nodoc:
+      SETTINGS_INITIAL_WINDOW = 0x4_u16
+      # :nodoc:
+      SETTINGS_MAX_FRAME_SIZE = 0x5_u16
+      # :nodoc:
+      SETTINGS_MAX_HEADER_LIST_SIZE = 0x6_u16
 
-      # RFC 7540 Section 7 error codes
-      ERR_NO_ERROR           = 0x0_u32
-      ERR_PROTOCOL_ERROR     = 0x1_u32
-      ERR_INTERNAL_ERROR     = 0x2_u32
+      # :nodoc:
+      ERR_NO_ERROR = 0x0_u32
+      # :nodoc:
+      ERR_PROTOCOL_ERROR = 0x1_u32
+      # :nodoc:
+      ERR_INTERNAL_ERROR = 0x2_u32
+      # :nodoc:
       ERR_FLOW_CONTROL_ERROR = 0x3_u32
-      ERR_SETTINGS_TIMEOUT   = 0x4_u32
-      ERR_STREAM_CLOSED      = 0x5_u32
-      ERR_FRAME_SIZE_ERROR   = 0x6_u32
-      ERR_REFUSED_STREAM     = 0x7_u32
-      ERR_CANCEL             = 0x8_u32
-      ERR_COMPRESSION_ERROR  = 0x9_u32
-      ERR_ENHANCE_YOUR_CALM  = 0xb_u32
+      # :nodoc:
+      ERR_SETTINGS_TIMEOUT = 0x4_u32
+      # :nodoc:
+      ERR_STREAM_CLOSED = 0x5_u32
+      # :nodoc:
+      ERR_FRAME_SIZE_ERROR = 0x6_u32
+      # :nodoc:
+      ERR_REFUSED_STREAM = 0x7_u32
+      # :nodoc:
+      ERR_CANCEL = 0x8_u32
+      # :nodoc:
+      ERR_COMPRESSION_ERROR = 0x9_u32
+      # :nodoc:
+      ERR_ENHANCE_YOUR_CALM = 0xb_u32
 
-      MAX_DATA_CHUNK                 =          16_384
-      MIN_MAX_FRAME_SIZE             =      16_384_u32
-      MAX_MAX_FRAME_SIZE             =  16_777_215_u32
-      DEFAULT_MAX_FRAME_SIZE         =   1_048_576_u32
-      DEFAULT_MAX_CONCURRENT_STREAMS =         128_u32
-      RFC_INITIAL_WINDOW_SIZE        =      65_535_i64
-      MAX_WINDOW_SIZE                = 0x7FFF_FFFF_i64
-      DEFAULT_LOCAL_WINDOW           =  16_777_216_u32
-      DEFAULT_MAX_MESSAGE_BYTES      = 64 * 1024 * 1024
+      # :nodoc:
+      MAX_DATA_CHUNK = 16_384
+      # Minimum RFC 7540 `SETTINGS_MAX_FRAME_SIZE` (16 KiB).
+      MIN_MAX_FRAME_SIZE = 16_384_u32
+      # Maximum RFC 7540 `SETTINGS_MAX_FRAME_SIZE` (16 MiB - 1).
+      MAX_MAX_FRAME_SIZE = 16_777_215_u32
+      # Default advertised HTTP/2 maximum frame size (1 MiB).
+      DEFAULT_MAX_FRAME_SIZE = 1_048_576_u32
+      # Default advertised maximum concurrent HTTP/2 streams per connection (`128`).
+      DEFAULT_MAX_CONCURRENT_STREAMS = 128_u32
+      # RFC 7540 initial flow-control window size (`65_535` bytes).
+      RFC_INITIAL_WINDOW_SIZE = 65_535_i64
+      # Maximum RFC 7540 flow-control window size (`2^31 - 1` bytes).
+      MAX_WINDOW_SIZE = 0x7FFF_FFFF_i64
+      # Default local HTTP/2 connection and stream flow-control window (16 MiB).
+      DEFAULT_LOCAL_WINDOW = 16_777_216_u32
+      # Default maximum compressed gRPC message size (64 MiB).
+      DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
+      # Default maximum decompressed gRPC message size (64 MiB).
       DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
 
       # Raised when an inbound HTTP/2 frame exceeds `max_frame_size`.
@@ -83,6 +124,8 @@ module Arrow
       # Memory is invisible to Boehm GC (no mark-phase scanning, no heap pressure).
       # Callers MUST NOT retain slices from `#to_slice` after returning the buffer
       # to `BufferPool` or calling `#free`.
+
+      # :nodoc:
       class NativeByteBuffer < IO
         include Arrow::IPC::DirectWritableBuffer
 
@@ -207,6 +250,8 @@ module Arrow
       end
 
       # Thread-safe and fiber-safe pool of off-GC `NativeByteBuffer` instances.
+
+      # :nodoc:
       module BufferPool
         extend self
 
@@ -275,6 +320,8 @@ module Arrow
       # Exclusively owned message payload backed by a checked-out `NativeByteBuffer`.
       # Safe to transfer across fibers/threads through channels/queues; call `#release`
       # once processing completes to return the underlying buffer to `BufferPool`.
+
+      # :nodoc:
       class PooledMessage
         @buf : NativeByteBuffer?
         @offset : Int32
@@ -317,6 +364,8 @@ module Arrow
       # Bounded Zstd compression/decompression helper delegating context pooling
       # and compression directly to `::Zstd` while strictly enforcing
       # `max_decompressed_bytes` during streaming decompression.
+
+      # :nodoc:
       module Zstd
         extend self
 
@@ -448,6 +497,8 @@ module Arrow
       # Uses Crystal stdlib `Compress::Gzip::Writer` for compression while
       # keeping bounded incremental streaming inflate for `max_decompressed_bytes`
       # and multi-member RFC 1952 gRPC payloads.
+
+      # :nodoc:
       module Gzip
         extend self
 
@@ -601,6 +652,7 @@ module Arrow
         end
       end
 
+      # :nodoc:
       struct Frame
         getter type : UInt8
         getter flags : UInt8
@@ -633,6 +685,8 @@ module Arrow
 
       # RFC 7541 HPACK header block encoder/decoder supporting the full 61-entry
       # static table, Appendix B Huffman coding, and per-connection dynamic tables.
+
+      # :nodoc:
       module Hpack
         extend self
 
@@ -1347,6 +1401,7 @@ module Arrow
         payload[1, end_pos - 1]
       end
 
+      # :nodoc:
       def self.parse_settings(payload : Bytes) : Array({UInt16, UInt32})
         unless payload.size % 6 == 0
           raise FrameSizeError.new("SETTINGS payload size #{payload.size} is not a multiple of 6")
@@ -1362,6 +1417,7 @@ module Arrow
         entries
       end
 
+      # :nodoc:
       def self.parse_window_update(payload : Bytes) : UInt32
         unless payload.size == 4
           raise FrameSizeError.new("WINDOW_UPDATE payload size must be 4, got #{payload.size}")
@@ -1369,6 +1425,7 @@ module Arrow
         IO::ByteFormat::BigEndian.decode(UInt32, payload) & 0x7FFF_FFFF_u32
       end
 
+      # :nodoc:
       def self.parse_rst_stream(payload : Bytes) : UInt32
         unless payload.size == 4
           raise FrameSizeError.new("RST_STREAM payload size must be 4, got #{payload.size}")
@@ -1376,6 +1433,7 @@ module Arrow
         IO::ByteFormat::BigEndian.decode(UInt32, payload)
       end
 
+      # :nodoc:
       def self.write_frame_unflushed(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, payload : Bytes) : Nil
         len = payload.size
         hdr = uninitialized UInt8[9]
@@ -1393,6 +1451,7 @@ module Arrow
         io.write(payload) if len > 0
       end
 
+      # :nodoc:
       def self.write_frame_two_parts_unflushed(
         io : IO,
         type : UInt8,
@@ -1418,11 +1477,13 @@ module Arrow
         io.write(part2) unless part2.empty?
       end
 
+      # :nodoc:
       def self.write_frame(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, payload : Bytes) : Nil
         write_frame_unflushed(io, type, flags, stream_id, payload)
         io.flush
       end
 
+      # :nodoc:
       def self.read_frame(io : IO, max_frame_size : Int32 = MAX_MAX_FRAME_SIZE.to_i32) : Frame?
         hdr = uninitialized UInt8[9]
         n = io.read(hdr.to_slice)
@@ -1501,6 +1562,7 @@ module Arrow
         Frame.new(type, flags, sid, dst)
       end
 
+      # :nodoc:
       def self.write_settings(
         io : IO,
         initial_window : UInt32 = DEFAULT_LOCAL_WINDOW,
@@ -1530,10 +1592,12 @@ module Arrow
         write_frame(io, FRAME_SETTINGS, 0_u8, 0_u32, buf.to_slice[0, pos])
       end
 
+      # :nodoc:
       def self.write_settings_ack(io : IO) : Nil
         write_frame(io, FRAME_SETTINGS, FLAG_ACK, 0_u32, Bytes.empty)
       end
 
+      # :nodoc:
       def self.write_window_update(io : IO, stream_id : UInt32, increment : UInt32) : Nil
         return if increment == 0_u32
         buf = uninitialized UInt8[4]
@@ -1549,12 +1613,14 @@ module Arrow
         write_window_update(io, 0_u32, increment)
       end
 
+      # :nodoc:
       def self.write_rst_stream(io : IO, stream_id : UInt32, error_code : UInt32 = ERR_CANCEL) : Nil
         buf = uninitialized UInt8[4]
         IO::ByteFormat::BigEndian.encode(error_code, buf.to_slice)
         write_frame(io, FRAME_RST_STREAM, 0_u8, stream_id, buf.to_slice)
       end
 
+      # :nodoc:
       def self.write_goaway(
         io : IO,
         last_stream_id : UInt32 = 0_u32,
@@ -1618,6 +1684,8 @@ module Arrow
       # Thread/fiber-safe RFC 7540 HTTP/2 connection writer enforcing both
       # connection-level and per-stream outbound flow-control windows and
       # `SETTINGS_MAX_FRAME_SIZE` without head-of-line blocking or frame interleaving.
+
+      # :nodoc:
       class ConnectionWriter
         getter write_timeout : Time::Span?
 
@@ -2519,6 +2587,8 @@ module Arrow
       # Extracts complete 5-byte length-prefixed gRPC messages from an accumulating buffer,
       # enforcing `max_message_bytes` (preventing UInt32 -> Int32 negative-length overflow)
       # and bounded `gzip` / `zstd` decompression (`max_decompressed_bytes`).
+
+      # :nodoc:
       class GrpcMessageDecoder
         property? gzip : Bool
         property encoding : String?

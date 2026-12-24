@@ -5,21 +5,30 @@ module Arrow
     # Spec-compliant Protobuf v3 wire encoder/decoder implementing
     # Apache Arrow's official `arrow.flight.protocol` (`Flight.proto`) messages.
     module Protobuf
-      WIRE_VARINT  = 0_u8
+      # Protobuf wire type 0: variable-length integers (`int32`, `int64`, `uint32`, `uint64`, `sint32`, `sint64`, `bool`, `enum`).
+      WIRE_VARINT = 0_u8
+      # Protobuf wire type 1: 64-bit fixed-width values (`fixed64`, `sfixed64`, `double`).
       WIRE_FIXED64 = 1_u8
-      WIRE_LEN     = 2_u8
+      # Protobuf wire type 2: length-delimited values (`string`, `bytes`, embedded messages, packed repeated fields).
+      WIRE_LEN = 2_u8
+      # Protobuf wire type 5: 32-bit fixed-width values (`fixed32`, `sfixed32`, `float`).
       WIRE_FIXED32 = 5_u8
 
+      # Raised when a Protobuf wire payload is truncated, malformed, or overflows varint bounds.
       class Error < Arrow::Error
       end
 
       # Captured unknown wire field allowing lossless round-tripping of forward-compatible
       # protobuf extensions / unknown fields.
       struct UnknownField
+        # Protobuf field number.
         getter field_num : Int32
+        # Protobuf wire type discriminator (`WIRE_VARINT`, `WIRE_FIXED64`, `WIRE_LEN`, or `WIRE_FIXED32`).
         getter wire_type : UInt8
+        # Raw wire-encoded bytes for this field's payload.
         getter raw_bytes : Bytes
 
+        # Creates an `UnknownField` entry.
         def initialize(@field_num : Int32, @wire_type : UInt8, @raw_bytes : Bytes)
         end
       end
@@ -53,6 +62,7 @@ module Arrow
         encode_fast { |w| encode_timestamp_to(time, w) }
       end
 
+      # :nodoc:
       def self.encode_timestamp_to(time : Time, w : FastWriterRef) : Nil
         utc = time.to_utc
         w.write_int64_field(1, utc.to_unix)
@@ -64,6 +74,7 @@ module Arrow
         decode_timestamp_from(SliceReader.new(bytes))
       end
 
+      # :nodoc:
       def self.decode_timestamp_from(r : SliceReader) : Time
         seconds = 0_i64
         nanos = 0_i32
@@ -77,6 +88,7 @@ module Arrow
         Time.unix(seconds) + nanos.nanoseconds
       end
 
+      # :nodoc:
       class Writer
         @io = IO::Memory.new
 
@@ -332,6 +344,7 @@ module Arrow
         end
       end
 
+      # :nodoc:
       class Reader
         @io : IO::Memory
         @len : Int32
@@ -667,6 +680,7 @@ module Arrow
         end
       end
 
+      # Returns the number of bytes required to encode unsigned `value` as a Protobuf base-128 varint.
       @[AlwaysInline]
       def self.varint_size(value : UInt64) : Int32
         return 1 if value < 0x80_u64
@@ -686,6 +700,8 @@ module Arrow
       # Starts writing into a caller-provided stack buffer or native buffer and
       # promotes to off-GC `LibC.malloc` memory only if capacity is exceeded.
       # Always pair with `#free` in an `ensure` block.
+
+      # :nodoc:
       struct FastWriter
         getter ptr : Pointer(UInt8)
         getter len : Int32
@@ -1130,6 +1146,8 @@ module Arrow
 
       # Lightweight 1-word handle to a stack- or scratch-resident `FastWriter`,
       # allowing zero-allocation recursive `encode_to(w : FastWriterRef)` methods.
+
+      # :nodoc:
       struct FastWriterRef
         def initialize(@w : Pointer(FastWriter))
         end
@@ -1339,6 +1357,8 @@ module Arrow
       end
 
       # Zero-allocation, zero-copy stack cursor over a raw protobuf byte slice.
+
+      # :nodoc:
       struct SliceReader
         getter ptr : Pointer(UInt8)
         getter len : Int32
@@ -1591,31 +1611,40 @@ module Arrow
     # path_desc = Arrow::Flight::FlightDescriptor.for_path(["catalog", "table"])
     # ```
     struct FlightDescriptor
+      # Descriptor kind (`DescriptorType::Path` or `DescriptorType::Cmd`).
       getter type : DescriptorType
+      # Opaque command bytes when `#type` is `DescriptorType::Cmd`.
       getter cmd : Bytes
+      # Hierarchical path segments when `#type` is `DescriptorType::Path`.
       getter path : Array(String)
 
+      # Builds a `DescriptorType::Cmd` `FlightDescriptor` from a command string.
       def self.for_command(sql_or_cmd : String) : FlightDescriptor
         new(DescriptorType::Cmd, sql_or_cmd.to_slice, [] of String)
       end
 
+      # Builds a `DescriptorType::Path` `FlightDescriptor` from path segments.
       def self.for_path(path : Array(String)) : FlightDescriptor
         new(DescriptorType::Path, Bytes.empty, path)
       end
 
+      # Creates a `FlightDescriptor` with explicit `type`, `cmd`, and `path`.
       def initialize(@type : DescriptorType = DescriptorType::Unknown, @cmd : Bytes = Bytes.empty, @path : Array(String) = [] of String)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_int32_field(1, @type.value)
         w.write_bytes_field(2, @cmd)
         @path.each { |p| w.write_string_field(3, p) }
       end
 
+      # Serializes this `FlightDescriptor` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : FlightDescriptor
         t = DescriptorType::Unknown
         cmd = Bytes.empty
@@ -1631,6 +1660,7 @@ module Arrow
         new(t, cmd, path)
       end
 
+      # Decodes a `FlightDescriptor` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : FlightDescriptor
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1640,25 +1670,33 @@ module Arrow
     #
     # ```
     # ticket = Arrow::Flight::Ticket.new("partition-0")
+    # decoded = Arrow::Flight::Ticket.from_proto(ticket.to_proto)
+    # String.new(decoded.ticket) # => "partition-0"
     # ```
     struct Ticket
+      # Opaque ticket byte payload.
       getter ticket : Bytes
 
+      # Creates a `Ticket` wrapping raw `ticket` bytes.
       def initialize(@ticket : Bytes)
       end
 
+      # Creates a `Ticket` from UTF-8 string `str`.
       def self.new(str : String)
         new(str.to_slice)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @ticket)
       end
 
+      # Serializes this `Ticket` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : Ticket
         t = Bytes.empty
         r.each_field do |fn, wt|
@@ -1667,6 +1705,7 @@ module Arrow
         new(t)
       end
 
+      # Decodes a `Ticket` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : Ticket
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1674,19 +1713,24 @@ module Arrow
 
     # URI endpoint location advertised inside a `FlightEndpoint`.
     struct Location
+      # Endpoint URI (e.g. `"grpc://127.0.0.1:8815"` or `"grpc+tls://host:443"`).
       getter uri : String
 
+      # Creates a `Location` for `uri`.
       def initialize(@uri : String)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @uri)
       end
 
+      # Serializes this `Location` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : Location
         uri = ""
         r.each_field do |fn, wt|
@@ -1695,6 +1739,7 @@ module Arrow
         new(uri)
       end
 
+      # Decodes a `Location` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : Location
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1702,11 +1747,16 @@ module Arrow
 
     # Single readable partition of a `FlightInfo`, pairing a `Ticket` with zero or more `Location` URIs.
     struct FlightEndpoint
+      # Ticket passed to `DoGet` to stream this partition.
       getter ticket : Ticket
+      # Candidate server `Location` URIs serving `#ticket` (empty implies the current server).
       getter locations : Array(Location)
+      # Optional UTC expiration timestamp after which `#ticket` may become invalid.
       getter expiration_time : Time?
+      # Optional application-defined metadata bytes.
       getter app_metadata : Bytes
 
+      # Creates a `FlightEndpoint` with `ticket` and optional `locations`, `expiration_time`, and `app_metadata`.
       def initialize(
         @ticket : Ticket,
         @locations : Array(Location) = [] of Location,
@@ -1715,6 +1765,7 @@ module Arrow
       )
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_message(1) { @ticket.encode_to(w) }
         @locations.each { |loc| w.write_message(2) { loc.encode_to(w) } }
@@ -1724,10 +1775,12 @@ module Arrow
         w.write_bytes_field(4, @app_metadata)
       end
 
+      # Serializes this `FlightEndpoint` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : FlightEndpoint
         tk = Ticket.new(Bytes.empty)
         locs = [] of Location
@@ -1745,6 +1798,7 @@ module Arrow
         new(tk, locs, exp, meta)
       end
 
+      # Decodes a `FlightEndpoint` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : FlightEndpoint
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1752,15 +1806,29 @@ module Arrow
 
     # Flight execution metadata returned by `GetFlightInfo` and `ListFlights`,
     # containing the Arrow IPC schema, descriptor, endpoints, and optional row/byte estimates.
+    #
+    # ```
+    # info = client.get_flight_info(Arrow::Flight::FlightDescriptor.for_path(["events"]))
+    # schema = Arrow::Flight::WireCodec.decode_schema(info.schema_bytes)
+    # puts "#{schema.fields.size} fields across #{info.endpoints.size} endpoints"
+    # ```
     struct FlightInfo
+      # Encapsulated Arrow IPC Schema message bytes.
       getter schema_bytes : Bytes
+      # `FlightDescriptor` associated with this flight.
       getter descriptor : FlightDescriptor
+      # Readable `FlightEndpoint` partitions for fetching the flight's data.
       getter endpoints : Array(FlightEndpoint)
+      # Estimated total row count across all endpoints (`-1` if unknown).
       getter total_records : Int64
+      # Estimated total byte size across all endpoints (`-1` if unknown).
       getter total_bytes : Int64
+      # Returns `true` if endpoints must be consumed in order to preserve row ordering.
       getter? ordered : Bool
+      # Optional application-defined metadata bytes.
       getter app_metadata : Bytes
 
+      # Creates a `FlightInfo` with `schema_bytes`, `descriptor`, `endpoints`, and optional size/ordering metadata.
       def initialize(
         @schema_bytes : Bytes,
         @descriptor : FlightDescriptor,
@@ -1772,6 +1840,7 @@ module Arrow
       )
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @schema_bytes)
         w.write_message(2) { @descriptor.encode_to(w) }
@@ -1784,10 +1853,12 @@ module Arrow
         w.write_bytes_field(7, @app_metadata)
       end
 
+      # Serializes this `FlightInfo` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : FlightInfo
         sb = Bytes.empty
         desc = FlightDescriptor.new
@@ -1811,6 +1882,7 @@ module Arrow
         new(sb, desc, eps, recs, tb, ord, meta)
       end
 
+      # Decodes a `FlightInfo` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : FlightInfo
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1818,19 +1890,24 @@ module Arrow
 
     # Serialized Arrow IPC schema wrapper returned by `GetSchema`.
     struct SchemaResult
+      # Encapsulated Arrow IPC Schema message bytes.
       getter schema : Bytes
 
+      # Creates a `SchemaResult` wrapping `schema` IPC bytes.
       def initialize(@schema : Bytes = Bytes.empty)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @schema)
       end
 
+      # Serializes this `SchemaResult` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : SchemaResult
         s = Bytes.empty
         r.each_field do |fn, wt|
@@ -1839,6 +1916,7 @@ module Arrow
         new(s)
       end
 
+      # Decodes a `SchemaResult` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : SchemaResult
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1846,21 +1924,27 @@ module Arrow
 
     # Client message sent during a Flight `Handshake` RPC.
     struct HandshakeRequest
+      # Client-negotiated protocol version integer.
       getter protocol_version : UInt64
+      # Opaque authentication or negotiation payload.
       getter payload : Bytes
 
+      # Creates a `HandshakeRequest` with `protocol_version` and `payload`.
       def initialize(@protocol_version : UInt64 = 0_u64, @payload : Bytes = Bytes.empty)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_uint64_field(1, @protocol_version)
         w.write_bytes_field(2, @payload)
       end
 
+      # Serializes this `HandshakeRequest` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : HandshakeRequest
         ver = 0_u64
         payload = Bytes.empty
@@ -1874,6 +1958,7 @@ module Arrow
         new(ver, payload)
       end
 
+      # Decodes a `HandshakeRequest` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : HandshakeRequest
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1881,21 +1966,27 @@ module Arrow
 
     # Server reply sent during a Flight `Handshake` RPC.
     struct HandshakeResponse
+      # Server-selected protocol version integer.
       getter protocol_version : UInt64
+      # Opaque handshake response payload (such as a session token).
       getter payload : Bytes
 
+      # Creates a `HandshakeResponse` with `protocol_version` and `payload`.
       def initialize(@protocol_version : UInt64 = 0_u64, @payload : Bytes = Bytes.empty)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_uint64_field(1, @protocol_version)
         w.write_bytes_field(2, @payload)
       end
 
+      # Serializes this `HandshakeResponse` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : HandshakeResponse
         ver = 0_u64
         payload = Bytes.empty
@@ -1909,6 +2000,7 @@ module Arrow
         new(ver, payload)
       end
 
+      # Decodes a `HandshakeResponse` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : HandshakeResponse
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1916,21 +2008,27 @@ module Arrow
 
     # Official `Flight.proto` `BasicAuth` (note: username = 2, password = 3).
     struct BasicAuth
+      # Username credential (field 2).
       getter username : String
+      # Password credential (field 3).
       getter password : String
 
+      # Creates a `BasicAuth` payload with `username` and `password`.
       def initialize(@username : String = "", @password : String = "")
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(2, @username)
         w.write_string_field(3, @password)
       end
 
+      # Serializes this `BasicAuth` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : BasicAuth
         user = ""
         pass = ""
@@ -1944,6 +2042,7 @@ module Arrow
         new(user, pass)
       end
 
+      # Decodes a `BasicAuth` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : BasicAuth
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1951,21 +2050,27 @@ module Arrow
 
     # Describes a supported server action returned by `ListActions`.
     struct ActionType
+      # Action name identifying the server handler.
       getter type : String
+      # Human-readable description of the action.
       getter description : String
 
+      # Creates an `ActionType` with `type` and `description`.
       def initialize(@type : String = "", @description : String = "")
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @type)
         w.write_string_field(2, @description)
       end
 
+      # Serializes this `ActionType` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : ActionType
         t = ""
         d = ""
@@ -1979,6 +2084,7 @@ module Arrow
         new(t, d)
       end
 
+      # Decodes an `ActionType` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : ActionType
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -1986,19 +2092,24 @@ module Arrow
 
     # Request payload for the `CancelFlightInfo` action.
     struct CancelFlightInfoRequest
+      # `FlightInfo` describing the flight execution to cancel.
       getter info : FlightInfo
 
+      # Creates a `CancelFlightInfoRequest` targeting `info`.
       def initialize(@info : FlightInfo)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_message(1) { @info.encode_to(w) }
       end
 
+      # Serializes this `CancelFlightInfoRequest` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : CancelFlightInfoRequest
         info = FlightInfo.new(Bytes.empty, FlightDescriptor.new)
         r.each_field do |fn, wt|
@@ -2007,6 +2118,7 @@ module Arrow
         new(info)
       end
 
+      # Decodes a `CancelFlightInfoRequest` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : CancelFlightInfoRequest
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -2014,19 +2126,24 @@ module Arrow
 
     # Result payload returned by the `CancelFlightInfo` action.
     struct CancelFlightInfoResult
+      # Reported cancellation outcome.
       getter status : CancelStatus
 
+      # Creates a `CancelFlightInfoResult` with `status`.
       def initialize(@status : CancelStatus = CancelStatus::Unspecified)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_int32_field(1, @status.value)
       end
 
+      # Serializes this `CancelFlightInfoResult` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : CancelFlightInfoResult
         st = CancelStatus::Unspecified
         r.each_field do |fn, wt|
@@ -2035,6 +2152,7 @@ module Arrow
         new(st)
       end
 
+      # Decodes a `CancelFlightInfoResult` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : CancelFlightInfoResult
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -2042,11 +2160,16 @@ module Arrow
 
     # Single Arrow IPC message frame exchanged during `DoGet`, `DoPut`, and `DoExchange`.
     struct FlightData
+      # Optional `FlightDescriptor` (required on the first message of `DoPut`).
       getter descriptor : FlightDescriptor?
+      # Raw Flatbuffer `Message` header bytes (Schema or RecordBatch).
       getter data_header : Bytes
+      # Optional application-defined metadata bytes.
       getter app_metadata : Bytes
+      # Concatenated 8-byte-aligned Arrow IPC body buffers (field 1000).
       getter data_body : Bytes
 
+      # Creates a `FlightData` message frame.
       def initialize(
         @descriptor : FlightDescriptor? = nil,
         @data_header : Bytes = Bytes.empty,
@@ -2055,6 +2178,7 @@ module Arrow
       )
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         if d = @descriptor
           w.write_message(1) { d.encode_to(w) }
@@ -2065,10 +2189,12 @@ module Arrow
         w.write_bytes_field(1000, @data_body)
       end
 
+      # Serializes this `FlightData` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : FlightData
         desc : FlightDescriptor? = nil
         hdr = Bytes.empty
@@ -2086,6 +2212,7 @@ module Arrow
         new(desc, hdr, meta, body)
       end
 
+      # Decodes a `FlightData` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : FlightData
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -2093,19 +2220,24 @@ module Arrow
 
     # Server acknowledgement payload returned during `DoPut`.
     struct PutResult
+      # Optional application-defined metadata bytes returned by the server.
       getter app_metadata : Bytes
 
+      # Creates a `PutResult` carrying `app_metadata`.
       def initialize(@app_metadata : Bytes = Bytes.empty)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @app_metadata)
       end
 
+      # Serializes this `PutResult` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : PutResult
         meta = Bytes.empty
         r.each_field do |fn, wt|
@@ -2114,6 +2246,7 @@ module Arrow
         new(meta)
       end
 
+      # Decodes a `PutResult` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : PutResult
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -2121,19 +2254,24 @@ module Arrow
 
     # Opaque filter expression passed to `ListFlights`.
     struct Criteria
+      # Opaque server-interpreted filter expression bytes.
       getter expression : Bytes
 
+      # Creates a `Criteria` wrapping `expression`.
       def initialize(@expression : Bytes = Bytes.empty)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @expression)
       end
 
+      # Serializes this `Criteria` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : Criteria
         expr = Bytes.empty
         r.each_field do |fn, wt|
@@ -2142,28 +2280,40 @@ module Arrow
         new(expr)
       end
 
+      # Decodes a `Criteria` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : Criteria
         from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
 
     # Action request (type name + opaque body) sent to `DoAction`.
+    #
+    # ```
+    # action = Arrow::Flight::Action.new("ping", "hello".to_slice)
+    # results = client.do_action(action)
+    # ```
     struct Action
+      # Action name identifying the server handler.
       getter type : String
+      # Opaque action request body bytes.
       getter body : Bytes
 
+      # Creates an `Action` with `type` and optional `body`.
       def initialize(@type : String, @body : Bytes = Bytes.empty)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(1, @type)
         w.write_bytes_field(2, @body)
       end
 
+      # Serializes this `Action` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : Action
         t = ""
         b = Bytes.empty
@@ -2177,6 +2327,7 @@ module Arrow
         new(t, b)
       end
 
+      # Decodes an `Action` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : Action
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -2184,19 +2335,24 @@ module Arrow
 
     # Opaque result payload returned from `DoAction`.
     struct ActionResult
+      # Opaque result body bytes.
       getter body : Bytes
 
+      # Creates an `ActionResult` wrapping `body`.
       def initialize(@body : Bytes = Bytes.empty)
       end
 
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_bytes_field(1, @body)
       end
 
+      # Serializes this `ActionResult` to Protobuf wire bytes.
       def to_proto : Bytes
         Protobuf.encode_fast { |w| encode_to(w) }
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : ActionResult
         b = Bytes.empty
         r.each_field do |fn, wt|
@@ -2205,6 +2361,7 @@ module Arrow
         new(b)
       end
 
+      # Decodes an `ActionResult` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : ActionResult
         from_reader(Protobuf::SliceReader.new(bytes))
       end
@@ -2212,18 +2369,26 @@ module Arrow
 
     # Empty Protobuf message placeholder (`arrow.flight.protocol.Empty`).
     struct Empty
+      # Creates an `Empty` message.
+      def initialize
+      end
+
+      # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
       end
 
+      # Serializes this empty message to Protobuf wire bytes (`Bytes.empty`).
       def to_proto : Bytes
         Bytes.empty
       end
 
+      # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : Empty
         r.each_field { |_fn, wt| r.skip(wt) }
         new
       end
 
+      # Decodes an `Empty` message from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : Empty
         from_reader(Protobuf::SliceReader.new(bytes))
       end
