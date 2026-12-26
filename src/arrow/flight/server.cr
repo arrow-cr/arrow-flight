@@ -496,7 +496,7 @@ module Arrow
         @activity = H2Grpc::ConnectionActivity.new
         @accepted_at : Time::Instant = Time.instant
         @idle_since : Time::Instant = Time.instant
-        @ping_sent = false
+        @ping_sent_at : Time::Instant? = nil
         @peer : String?
         @peer_certificate : OpenSSL::X509::Certificate?
 
@@ -606,13 +606,16 @@ module Arrow
           end
 
           return unless interval = @server.keepalive_interval
-          if silence < interval
-            @ping_sent = false
-          elsif !@ping_sent
-            @ping_sent = true
+          if at = @ping_sent_at
+            waited = now - at
+            if silence < waited
+              @ping_sent_at = nil
+            elsif waited >= @server.keepalive_timeout
+              abort
+            end
+          elsif silence >= interval
+            @ping_sent_at = now
             @writer.try(&.enqueue_ping("keepaliv".to_slice)) rescue nil
-          elsif silence >= interval + @server.keepalive_timeout
-            abort
           end
         end
 

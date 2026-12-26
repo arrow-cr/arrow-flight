@@ -1,5 +1,5 @@
 name: arrow-flight
-version: 1.0.1
+version: 1.0.2
 authors:
   - Stephen Belanger
 
@@ -11,13 +11,13 @@ description: |
 dependencies:
   arrow-ipc:
     github: arrow-cr/arrow-ipc
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-array:
     github: arrow-cr/arrow-array
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   arrow-select:
     github: arrow-cr/arrow-select
-    version: ~> 1.0.0
+    version: ~> 1.0.2
   zstd:
     github: compress-cr/zstd
     version: ~> 1.0.0
