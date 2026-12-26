@@ -1,5 +1,35 @@
 require "./spec_helper"
 
+# Valid encodings of `field` with every wire type but `type`.
+private def mistyped(field : Int32, type : UInt8) : Array(Bytes)
+  payloads = {0_u8 => Bytes[0x81, 0x01], 1_u8 => Bytes.new(8, 7_u8), 2_u8 => "\u0002\u0008\u0001".to_slice, 5_u8 => Bytes.new(4, 9_u8)}
+  payloads.reject(type).map do |wire_type, payload|
+    IO::Memory.new.tap do |io|
+      tag = (field << 3) | wire_type
+      while tag > 127
+        io.write_byte((tag & 0x7F | 0x80).to_u8)
+        tag >>= 7
+      end
+      io.write_byte(tag.to_u8)
+      io.write(payload)
+    end.to_slice
+  end
+end
+
+# Expects each field of `bytes` to survive the same field with other wire types after it.
+private def expect_mistyped_ignored(bytes : Bytes, & : Bytes -> Bytes) : Nil
+  reader = Arrow::Flight::Protobuf::SliceReader.new(bytes)
+  types = {} of Int32 => UInt8
+  reader.each_field do |field, wire_type|
+    types[field] = wire_type
+    reader.skip(wire_type)
+  end
+  types.should_not be_empty
+  types.each do |field, wire_type|
+    mistyped(field, wire_type).each { |extra| (yield bytes + extra).hexstring.should eq(bytes.hexstring) }
+  end
+end
+
 describe "Arrow::Flight::Protobuf" do
   describe "Writer and Reader wire primitives" do
     it "encodes and decodes varints, multi-byte tags (e.g. 1000), strings, bytes, and nested messages" do
@@ -481,6 +511,41 @@ describe "Arrow::Flight::Protobuf" do
 
       cres = Arrow::Flight::CancelFlightInfoResult.new(Arrow::Flight::CancelStatus::Cancelled)
       Arrow::Flight::CancelFlightInfoResult.from_proto(cres.to_proto).status.should eq(Arrow::Flight::CancelStatus::Cancelled)
+    end
+
+    it "ignores known fields with another wire type, as unknown ones" do
+      endpoint = Arrow::Flight::FlightEndpoint.new(
+        Arrow::Flight::Ticket.new("t"), [Arrow::Flight::Location.new("grpc://a:1")], Time.utc(2027, 1, 1, nanosecond: 5), "m".to_slice
+      )
+      info = Arrow::Flight::FlightInfo.new(
+        Bytes[1, 2], Arrow::Flight::FlightDescriptor.for_command("q"), [endpoint], 10_i64, 80_i64, ordered: true, app_metadata: "m".to_slice
+      )
+      {
+        endpoint, info, endpoint.ticket, endpoint.locations[0], info.descriptor,
+        Arrow::Flight::FlightDescriptor.for_path(["a"]),
+        Arrow::Flight::PollInfo.new(info, info.descriptor, 0.5, Time.utc(2027, 1, 1)),
+        Arrow::Flight::FlightData.new(info.descriptor, Bytes[1], Bytes[2], Bytes[3]),
+        Arrow::Flight::SchemaResult.new(Bytes[1]),
+        Arrow::Flight::HandshakeRequest.new(2_u64, Bytes[1]),
+        Arrow::Flight::HandshakeResponse.new(2_u64, Bytes[1]),
+        Arrow::Flight::BasicAuth.new("u", "p"),
+        Arrow::Flight::ActionType.new("t", "d"),
+        Arrow::Flight::Action.new("t", Bytes[1]),
+        Arrow::Flight::ActionResult.new(Bytes[1]),
+        Arrow::Flight::PutResult.new(Bytes[1]),
+        Arrow::Flight::Criteria.new(Bytes[1]),
+        Arrow::Flight::CancelFlightInfoRequest.new(info),
+        Arrow::Flight::CancelFlightInfoResult.new(Arrow::Flight::CancelStatus::Cancelled),
+        Arrow::Flight::RenewFlightEndpointRequest.new(endpoint),
+      }.each do |message|
+        expect_mistyped_ignored(message.to_proto) { |bytes| message.class.from_proto(bytes).to_proto }
+      end
+
+      data = Arrow::Flight::FlightData.new(nil, Bytes[1], Bytes[2], Bytes[3]).to_proto
+      expect_mistyped_ignored(data) do |bytes|
+        view = Arrow::Flight::WireCodec.parse_flight_data(bytes)
+        Arrow::Flight::FlightData.new(view.descriptor, view.header, view.app_metadata, view.body).to_proto
+      end
     end
   end
 end

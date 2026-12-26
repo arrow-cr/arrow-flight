@@ -1,5 +1,7 @@
 require "arrow-buffer"
 
+require "uri"
+
 module Arrow
   module Flight
     # Spec-compliant Protobuf v3 wire encoder/decoder implementing
@@ -78,12 +80,16 @@ module Arrow
       def self.decode_timestamp_from(r : SliceReader) : Time
         seconds = 0_i64
         nanos = 0_i32
-        r.each_field do |fn, wt|
+        r.each_field(varint: {1, 2}) do |fn, wt|
           case fn
           when 1 then seconds = r.read_int64
           when 2 then nanos = r.read_int32
           else        r.skip(wt)
           end
+        end
+        # Range allowed by `google.protobuf.Timestamp`: years 0001 through 9999
+        unless -62_135_596_800_i64 <= seconds <= 253_402_300_799_i64 && 0 <= nanos <= 999_999_999
+          raise Protobuf::Error.new("Timestamp out of range: seconds=#{seconds} nanos=#{nanos}")
         end
         Time.unix(seconds) + nanos.nanoseconds
       end
@@ -374,6 +380,21 @@ module Arrow
           end
         end
 
+        # Yields every field, those of the numbers named here only with the wire type they are named
+        # for: with another one they are unknown fields, as for other decoders, and yielded as
+        # number 0 to be skipped.
+        def each_field(*, len = {0}, varint = {0}, fixed64 = {0}, &) : Nil
+          each_field do |field_num, wire_type|
+            known = case wire_type
+                    when WIRE_LEN     then len.includes?(field_num)
+                    when WIRE_VARINT  then varint.includes?(field_num)
+                    when WIRE_FIXED64 then fixed64.includes?(field_num)
+                    else                   false
+                    end
+            yield (known ? field_num : 0), wire_type
+          end
+        end
+
         def read_varint : UInt64
           res = 0_u64
           shift = 0
@@ -609,7 +630,7 @@ module Arrow
           k = ""
           v = ""
           read_map_entry do |sub|
-            sub.each_field do |fn, wt|
+            sub.each_field(len: {1, 2}) do |fn, wt|
               case fn
               when 1 then k = sub.read_string
               when 2 then v = sub.read_string
@@ -1406,6 +1427,22 @@ module Arrow
           end
         end
 
+        # Yields every field, those of the numbers named here only with the wire type they are named
+        # for: with another one they are unknown fields, as for other decoders, and yielded as
+        # number 0 to be skipped.
+        @[AlwaysInline]
+        def each_field(*, len = {0}, varint = {0}, fixed64 = {0}, &) : Nil
+          each_field do |field_num, wire_type|
+            known = case wire_type
+                    when WIRE_LEN     then len.includes?(field_num)
+                    when WIRE_VARINT  then varint.includes?(field_num)
+                    when WIRE_FIXED64 then fixed64.includes?(field_num)
+                    else                   false
+                    end
+            yield (known ? field_num : 0), wire_type
+          end
+        end
+
         @[AlwaysInline]
         def read_varint : UInt64
           raise Protobuf::Error.new("Unexpected EOF in Protobuf varint") if @pos >= @len
@@ -1649,9 +1686,9 @@ module Arrow
         t = DescriptorType::Unknown
         cmd = Bytes.empty
         path = [] of String
-        r.each_field do |fn, wt|
+        r.each_field(len: {2, 3}, varint: {1}) do |fn, wt|
           case fn
-          when 1 then t = DescriptorType.from_value(r.read_int32)
+          when 1 then t = DescriptorType.from_value?(r.read_int32) || DescriptorType::Unknown
           when 2 then cmd = r.read_bytes
           when 3 then path << r.read_string
           else        r.skip(wt)
@@ -1699,7 +1736,7 @@ module Arrow
       # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : Ticket
         t = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (t = r.read_bytes) : r.skip(wt)
         end
         new(t)
@@ -1716,8 +1753,40 @@ module Arrow
       # Endpoint URI (e.g. `"grpc://127.0.0.1:8815"` or `"grpc+tls://host:443"`).
       getter uri : String
 
+      # Location of a server that wants clients to fetch data over the connection they already
+      # have.
+      REUSE_CONNECTION = "arrow-flight-reuse-connection://?"
+
       # Creates a `Location` for `uri`.
       def initialize(@uri : String)
+      end
+
+      # Creates the location that stands for the current connection.
+      def self.reuse_connection : Location
+        new(REUSE_CONNECTION)
+      end
+
+      # Returns `true` if this location stands for the current connection.
+      def reuse_connection? : Bool
+        @uri.starts_with?("arrow-flight-reuse-connection:")
+      end
+
+      # Returns `{host, port, tls?}` of a `grpc://`, `grpc+tcp://` or `grpc+tls://` location, or
+      # `nil` if it is of another kind.
+      def endpoint? : {String, Int32, Bool}?
+        uri = URI.parse(@uri)
+        tls = case uri.scheme
+              when "grpc", "grpc+tcp" then false
+              when "grpc+tls"         then true
+              else                         return nil
+              end
+        host = uri.hostname
+        return nil if host.nil? || host.empty?
+        port = uri.port || (tls ? 443 : 80)
+        1 <= port <= 65_535 ? {host, port, tls} : nil
+      rescue URI::Error | OverflowError
+        # `URI` overflows on long port numbers
+        nil
       end
 
       # :nodoc:
@@ -1733,7 +1802,7 @@ module Arrow
       # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : Location
         uri = ""
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (uri = r.read_string) : r.skip(wt)
         end
         new(uri)
@@ -1765,6 +1834,12 @@ module Arrow
       )
       end
 
+      # Returns `true` if `#ticket` may no longer be valid at `time`.
+      def expired?(time : Time = Time.utc) : Bool
+        expiration = @expiration_time
+        !expiration.nil? && expiration <= time
+      end
+
       # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_message(1) { @ticket.encode_to(w) }
@@ -1786,7 +1861,7 @@ module Arrow
         locs = [] of Location
         exp : Time? = nil
         meta = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2, 3, 4}) do |fn, wt|
           case fn
           when 1 then tk = Ticket.from_reader(r.read_sub_reader)
           when 2 then locs << Location.from_reader(r.read_sub_reader)
@@ -1867,7 +1942,7 @@ module Arrow
         tb = 0_i64
         ord = false
         meta = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2, 3, 7}, varint: {4, 5, 6}) do |fn, wt|
           case fn
           when 1 then sb = r.read_bytes
           when 2 then desc = FlightDescriptor.from_reader(r.read_sub_reader)
@@ -1910,7 +1985,7 @@ module Arrow
       # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : SchemaResult
         s = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (s = r.read_bytes) : r.skip(wt)
         end
         new(s)
@@ -1933,6 +2008,11 @@ module Arrow
       def initialize(@protocol_version : UInt64 = 0_u64, @payload : Bytes = Bytes.empty)
       end
 
+      # Leaves out the payload, which may be a credential.
+      def inspect(io : IO) : Nil
+        io << "HandshakeRequest(" << @payload.size << " bytes)"
+      end
+
       # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_uint64_field(1, @protocol_version)
@@ -1948,7 +2028,7 @@ module Arrow
       def self.from_reader(r : Protobuf::SliceReader) : HandshakeRequest
         ver = 0_u64
         payload = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {2}, varint: {1}) do |fn, wt|
           case fn
           when 1 then ver = r.read_uint64
           when 2 then payload = r.read_bytes
@@ -1975,6 +2055,11 @@ module Arrow
       def initialize(@protocol_version : UInt64 = 0_u64, @payload : Bytes = Bytes.empty)
       end
 
+      # Leaves out the payload, which may be a credential.
+      def inspect(io : IO) : Nil
+        io << "HandshakeResponse(" << @payload.size << " bytes)"
+      end
+
       # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_uint64_field(1, @protocol_version)
@@ -1990,7 +2075,7 @@ module Arrow
       def self.from_reader(r : Protobuf::SliceReader) : HandshakeResponse
         ver = 0_u64
         payload = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {2}, varint: {1}) do |fn, wt|
           case fn
           when 1 then ver = r.read_uint64
           when 2 then payload = r.read_bytes
@@ -2017,6 +2102,11 @@ module Arrow
       def initialize(@username : String = "", @password : String = "")
       end
 
+      # Leaves out the password.
+      def inspect(io : IO) : Nil
+        io << "BasicAuth(@username=" << @username.inspect << ')'
+      end
+
       # :nodoc:
       def encode_to(w : Protobuf::FastWriterRef) : Nil
         w.write_string_field(2, @username)
@@ -2032,7 +2122,7 @@ module Arrow
       def self.from_reader(r : Protobuf::SliceReader) : BasicAuth
         user = ""
         pass = ""
-        r.each_field do |fn, wt|
+        r.each_field(len: {2, 3}) do |fn, wt|
           case fn
           when 2 then user = r.read_string
           when 3 then pass = r.read_string
@@ -2074,7 +2164,7 @@ module Arrow
       def self.from_reader(r : Protobuf::SliceReader) : ActionType
         t = ""
         d = ""
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2}) do |fn, wt|
           case fn
           when 1 then t = r.read_string
           when 2 then d = r.read_string
@@ -2112,7 +2202,7 @@ module Arrow
       # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : CancelFlightInfoRequest
         info = FlightInfo.new(Bytes.empty, FlightDescriptor.new)
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (info = FlightInfo.from_reader(r.read_sub_reader)) : r.skip(wt)
         end
         new(info)
@@ -2146,14 +2236,119 @@ module Arrow
       # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : CancelFlightInfoResult
         st = CancelStatus::Unspecified
-        r.each_field do |fn, wt|
-          fn == 1 ? (st = CancelStatus.from_value(r.read_int32)) : r.skip(wt)
+        r.each_field(varint: {1}) do |fn, wt|
+          fn == 1 ? (st = CancelStatus.from_value?(r.read_int32) || CancelStatus::Unspecified) : r.skip(wt)
         end
         new(st)
       end
 
       # Decodes a `CancelFlightInfoResult` from Protobuf wire `bytes`.
       def self.from_proto(bytes : Bytes) : CancelFlightInfoResult
+        from_reader(Protobuf::SliceReader.new(bytes))
+      end
+    end
+
+    # Request payload of the `RenewFlightEndpoint` action, asking the server to extend the
+    # expiration time of an endpoint. The action's result is the renewed `FlightEndpoint`.
+    struct RenewFlightEndpointRequest
+      # `FlightEndpoint` whose expiration time should be extended.
+      getter endpoint : FlightEndpoint
+
+      # Creates a `RenewFlightEndpointRequest` for `endpoint`.
+      def initialize(@endpoint : FlightEndpoint)
+      end
+
+      # :nodoc:
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        w.write_message(1) { @endpoint.encode_to(w) }
+      end
+
+      # Serializes this `RenewFlightEndpointRequest` to Protobuf wire bytes.
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      # :nodoc:
+      def self.from_reader(r : Protobuf::SliceReader) : RenewFlightEndpointRequest
+        endpoint = FlightEndpoint.new(Ticket.new(Bytes.empty))
+        r.each_field(len: {1}) do |fn, wt|
+          fn == 1 ? (endpoint = FlightEndpoint.from_reader(r.read_sub_reader)) : r.skip(wt)
+        end
+        new(endpoint)
+      end
+
+      # Decodes a `RenewFlightEndpointRequest` from Protobuf wire `bytes`.
+      def self.from_proto(bytes : Bytes) : RenewFlightEndpointRequest
+        from_reader(Protobuf::SliceReader.new(bytes))
+      end
+    end
+
+    # Progress of a long-running query, returned by `PollFlightInfo`.
+    struct PollInfo
+      # Results available so far; `nil` if none are.
+      getter info : FlightInfo?
+      # Descriptor for the next `PollFlightInfo` call; `nil` once the query has completed.
+      getter descriptor : FlightDescriptor?
+      # Fraction completed, from 0.0 to 1.0, if known.
+      getter progress : Float64?
+      # Time after which the server may forget the query.
+      getter expiration_time : Time?
+
+      # Creates a `PollInfo`.
+      def initialize(
+        @info : FlightInfo? = nil,
+        @descriptor : FlightDescriptor? = nil,
+        @progress : Float64? = nil,
+        @expiration_time : Time? = nil,
+      )
+      end
+
+      # Returns `true` once the query has completed and `#info` is final.
+      def complete? : Bool
+        @descriptor.nil?
+      end
+
+      # :nodoc:
+      def encode_to(w : Protobuf::FastWriterRef) : Nil
+        if info = @info
+          w.write_message(1) { info.encode_to(w) }
+        end
+        if desc = @descriptor
+          w.write_message(2) { desc.encode_to(w) }
+        end
+        if progress = @progress
+          w.write_double_field(3, progress, true)
+        end
+        if exp = @expiration_time
+          w.write_message(4) { Protobuf.encode_timestamp_to(exp, w) }
+        end
+      end
+
+      # Serializes this `PollInfo` to Protobuf wire bytes.
+      def to_proto : Bytes
+        Protobuf.encode_fast { |w| encode_to(w) }
+      end
+
+      # :nodoc:
+      def self.from_reader(r : Protobuf::SliceReader) : PollInfo
+        info : FlightInfo? = nil
+        desc : FlightDescriptor? = nil
+        progress : Float64? = nil
+        exp : Time? = nil
+        r.each_field(len: {1, 2, 4}, fixed64: {3}) do |fn, wt|
+          case fn
+          when 1 then info = FlightInfo.from_reader(r.read_sub_reader)
+          when 2 then desc = FlightDescriptor.from_reader(r.read_sub_reader)
+          when 3 then progress = r.read_double
+          when 4 then exp = Protobuf.decode_timestamp_from(r.read_sub_reader)
+          else        r.skip(wt)
+          end
+        end
+        new(info, desc, progress, exp)
+      end
+
+      # Decodes a `PollInfo` from Protobuf wire `bytes`.
+      def self.from_proto(bytes : Bytes) : PollInfo
         from_reader(Protobuf::SliceReader.new(bytes))
       end
     end
@@ -2200,7 +2395,7 @@ module Arrow
         hdr = Bytes.empty
         meta = Bytes.empty
         body = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2, 3, 1000}) do |fn, wt|
           case fn
           when    1 then desc = FlightDescriptor.from_reader(r.read_sub_reader)
           when    2 then hdr = r.read_bytes
@@ -2240,7 +2435,7 @@ module Arrow
       # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : PutResult
         meta = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (meta = r.read_bytes) : r.skip(wt)
         end
         new(meta)
@@ -2274,7 +2469,7 @@ module Arrow
       # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : Criteria
         expr = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (expr = r.read_bytes) : r.skip(wt)
         end
         new(expr)
@@ -2317,7 +2512,7 @@ module Arrow
       def self.from_reader(r : Protobuf::SliceReader) : Action
         t = ""
         b = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1, 2}) do |fn, wt|
           case fn
           when 1 then t = r.read_string
           when 2 then b = r.read_bytes
@@ -2355,7 +2550,7 @@ module Arrow
       # :nodoc:
       def self.from_reader(r : Protobuf::SliceReader) : ActionResult
         b = Bytes.empty
-        r.each_field do |fn, wt|
+        r.each_field(len: {1}) do |fn, wt|
           fn == 1 ? (b = r.read_bytes) : r.skip(wt)
         end
         new(b)

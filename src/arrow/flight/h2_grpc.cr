@@ -95,10 +95,32 @@ module Arrow
       MAX_WINDOW_SIZE = 0x7FFF_FFFF_i64
       # Default local HTTP/2 connection and stream flow-control window (16 MiB).
       DEFAULT_LOCAL_WINDOW = 16_777_216_u32
-      # Default maximum compressed gRPC message size (64 MiB).
-      DEFAULT_MAX_MESSAGE_BYTES = 64 * 1024 * 1024
-      # Default maximum decompressed gRPC message size (64 MiB).
-      DEFAULT_MAX_DECOMPRESSED_BYTES = 64 * 1024 * 1024
+      # Default maximum compressed gRPC message size (512 MiB). Other implementations send a
+      # whole record batch as one message whatever its size.
+      DEFAULT_MAX_MESSAGE_BYTES = 512 * 1024 * 1024
+      # Default maximum decompressed gRPC message size (512 MiB).
+      DEFAULT_MAX_DECOMPRESSED_BYTES = 512 * 1024 * 1024
+      # Default bound on the received message bytes a server keeps in memory per connection (1 GiB).
+      DEFAULT_MAX_CONNECTION_BYTES = 1024_i64 * 1024 * 1024
+      # Default size (256 MiB) above which outgoing record batches are split into several messages.
+      DEFAULT_MAX_BATCH_BYTES = 256 * 1024 * 1024
+
+      # Maximum decoded (and accumulated HEADERS + CONTINUATION) header list size (256 KiB).
+      MAX_HEADER_LIST_BYTES = 256 * 1024
+      # :nodoc:
+      # Header table size advertised in our SETTINGS, hence the upper bound for any
+      # dynamic table size update sent by the peer's HPACK encoder.
+      HPACK_TABLE_SIZE = 4096
+      # :nodoc:
+      # Bound on queued SETTINGS/PING ACK, WINDOW_UPDATE and RST_STREAM bytes for a
+      # peer that keeps soliciting replies without reading them.
+      MAX_PENDING_CONTROL_BYTES = 1024 * 1024
+      # :nodoc:
+      # Only six settings exist; more entries than this are an attempt to waste our time.
+      MAX_SETTINGS_ENTRIES = 128
+      # :nodoc:
+      # gRPC peers reject trailers above ~8 KiB, which would hide the status itself.
+      MAX_GRPC_MESSAGE_BYTES = 6 * 1024
 
       # Raised when an inbound HTTP/2 frame exceeds `max_frame_size`.
       class FrameSizeError < Error
@@ -110,6 +132,115 @@ module Arrow
 
       # Raised on malformed HTTP/2, HPACK, or gRPC wire frames.
       class ProtocolError < Error
+      end
+
+      # Raised when an HPACK header block cannot be decoded (RFC 7541 decoding error).
+      class CompressionError < ProtocolError
+      end
+
+      # Raised when a peer exceeds local resource limits (header floods, control-frame floods).
+      class ResourceLimitError < ProtocolError
+      end
+
+      # Raised when a gRPC message exceeds `max_message_bytes` or `max_decompressed_bytes`, or a
+      # connection exceeds its receive memory limit. Reported to peers as `RESOURCE_EXHAUSTED`.
+      class MessageTooLargeError < Error
+      end
+
+      # :nodoc:
+      # Maps a connection-fatal exception to its RFC 7540 Section 7 `GOAWAY` error code.
+      def self.goaway_code(ex : Exception) : UInt32
+        case ex
+        when FrameSizeError     then ERR_FRAME_SIZE_ERROR
+        when FlowControlError   then ERR_FLOW_CONTROL_ERROR
+        when CompressionError   then ERR_COMPRESSION_ERROR
+        when ResourceLimitError then ERR_ENHANCE_YOUR_CALM
+        when Error              then ERR_PROTOCOL_ERROR
+        else                         ERR_INTERNAL_ERROR
+        end
+      end
+
+      # :nodoc:
+      # Percent-encodes a `grpc-message` trailer value: bytes outside printable ASCII
+      # (and `%`) are not valid HTTP/2 header content. Overlong messages are truncated.
+      def self.encode_grpc_message_text(message : String) : String
+        bytes = message.to_slice
+        return message if bytes.size <= MAX_GRPC_MESSAGE_BYTES && bytes.all? { |b| b >= 0x20_u8 && b <= 0x7E_u8 && b != 0x25_u8 }
+        String.build do |io|
+          written = 0
+          message.each_char do |ch|
+            plain = ch.ascii? && ch.ord >= 0x20 && ch.ord <= 0x7E && ch != '%'
+            written += plain ? 1 : ch.bytesize * 3
+            if written > MAX_GRPC_MESSAGE_BYTES
+              io << "..."
+              break
+            end
+            if plain
+              io << ch
+            else
+              ch.each_byte do |b|
+                io << '%'
+                io << '0' if b < 0x10_u8
+                b.to_s(io, 16, upcase: true)
+              end
+            end
+          end
+        end
+      end
+
+      # :nodoc:
+      # Decodes a percent-encoded `grpc-message`, passing malformed escapes through verbatim.
+      def self.decode_grpc_message_text(value : String) : String
+        return value unless value.includes?('%')
+        bytes = value.to_slice
+        text = String.build(bytes.size) do |io|
+          i = 0
+          while i < bytes.size
+            if bytes[i] == 0x25_u8 && i + 2 < bytes.size &&
+               (hi = bytes[i + 1].unsafe_chr.to_i?(16)) && (lo = bytes[i + 2].unsafe_chr.to_i?(16))
+              io.write_byte((hi * 16 + lo).to_u8)
+              i += 3
+            else
+              io.write_byte(bytes[i])
+              i += 1
+            end
+          end
+        end
+        text.scrub
+      end
+
+      # :nodoc:
+      # Raises unless `name` and `value` can be sent as a header field: line breaks and other
+      # control characters would become header fields of their own once a proxy translates the
+      # request to HTTP/1.1. The message does not contain the value, which may be a credential.
+      def self.check_header(name : String, value : String) : Nil
+        raise ArgumentError.new("Invalid header name #{name.inspect}") unless valid_header_name?(name)
+        raise ArgumentError.new("The value of header #{name.inspect} contains control characters") unless valid_header_value?(value)
+      end
+
+      # :nodoc:
+      # Whether `name` is a lowercase RFC 9110 token.
+      def self.valid_header_name?(name : String) : Bool
+        !name.empty? && name.to_slice.all? do |byte|
+          case byte.unsafe_chr
+          when 'a'..'z', '0'..'9', '-', '_', '.', '!', '#', '$', '%', '&', '\'', '*', '+', '^', '`', '|', '~' then true
+          else                                                                                                     false
+          end
+        end
+      end
+
+      # :nodoc:
+      def self.valid_header_value?(value : String) : Bool
+        value.to_slice.all? { |byte| byte >= 0x20_u8 && byte != 0x7F_u8 || byte == 0x09_u8 }
+      end
+
+      # :nodoc:
+      # Size of a gRPC message with its 5-byte prefix.
+      def self.framed_size(message_size : Int) : Int32
+        if message_size.to_i64 > Int32::MAX - 5
+          raise MessageTooLargeError.new("gRPC message of #{message_size} bytes exceeds the 2 GiB limit")
+        end
+        message_size.to_i32 + 5
       end
 
       # :nodoc:
@@ -138,6 +269,8 @@ module Arrow
 
         getter size : Int32
         getter capacity : Int32
+        # `true` while owned by `BufferPool` (guarded by the pool mutex).
+        property? pooled : Bool = false
 
         def initialize(initial_capacity : Int32 = DEFAULT_INITIAL_CAPACITY)
           cap = Math.max(initial_capacity, 64)
@@ -188,11 +321,13 @@ module Arrow
           result = Bytes.new(@len)
           Intrinsics.memcpy(result.to_unsafe.as(Void*), @ptr.as(Void*), @len.to_u64, false)
           result
+        ensure
+          Arrow.keep_alive(self)
         end
 
         def ensure_capacity(needed : Int32) : Nil
           return if needed <= @cap
-          raise Error.new("NativeByteBuffer capacity overflow") if needed < 0
+          raise MessageTooLargeError.new("Message exceeds the 2 GiB buffer limit") if needed < 0
           new_cap = @cap.to_i64
           new_cap = 64_i64 if new_cap < 64_i64
           while new_cap < needed.to_i64
@@ -209,7 +344,7 @@ module Arrow
         @[AlwaysInline]
         def writable_slice(min_bytes : Int32) : Bytes
           needed = @len.to_i64 + min_bytes.to_i64
-          raise Error.new("NativeByteBuffer size overflow") if needed > Int32::MAX.to_i64
+          raise MessageTooLargeError.new("Message exceeds the 2 GiB buffer limit") if needed > Int32::MAX.to_i64
           ensure_capacity(needed.to_i32)
           Bytes.new(@ptr + @len, @cap - @len)
         end
@@ -224,7 +359,7 @@ module Arrow
           n = slice.size
           return if n == 0
           needed = @len.to_i64 + n.to_i64
-          raise Error.new("NativeByteBuffer size overflow") if needed > Int32::MAX.to_i64
+          raise MessageTooLargeError.new("Message exceeds the 2 GiB buffer limit") if needed > Int32::MAX.to_i64
           ensure_capacity(needed.to_i32)
           Intrinsics.memcpy((@ptr + @len).as(Void*), slice.to_unsafe.as(Void*), n.to_u64, false)
           @len += n
@@ -267,7 +402,11 @@ module Arrow
           if min_capacity > MAX_RETAINED_BYTES
             return NativeByteBuffer.new(min_capacity)
           end
-          buf = @@mutex.synchronize { @@pool.pop? }
+          buf = @@mutex.synchronize do
+            popped = @@pool.pop?
+            popped.pooled = false if popped
+            popped
+          end
           if buf
             buf.clear
             buf.ensure_capacity(min_capacity) if min_capacity > buf.capacity
@@ -282,10 +421,13 @@ module Arrow
             buf.free
             return
           end
-          buf.clear
           discard = false
           @@mutex.synchronize do
+            # Never hand the same buffer to two owners if it is returned twice.
+            return if buf.pooled?
+            buf.clear
             if @@pool.size < MAX_POOLED
+              buf.pooled = true
               @@pool << buf
             else
               discard = true
@@ -309,6 +451,7 @@ module Arrow
 
         def clear : Nil
           drained = @@mutex.synchronize do
+            @@pool.each(&.pooled = false)
             list = @@pool.dup
             @@pool.clear
             list
@@ -323,15 +466,51 @@ module Arrow
 
       # :nodoc:
       class PooledMessage
+        # Messages up to this size are kept on the GC heap: a native buffer has at least 16 KiB, so
+        # that queued small messages would occupy many times what was received.
+        MAX_SMALL_BYTES = 4096
+        # What a queued message occupies besides its contents.
+        private OVERHEAD = 64
+
         @buf : NativeByteBuffer?
         @offset : Int32
         @len : Int32
+        @small : Bytes = Bytes.empty
+        # How the contents are compressed, if they still are.
+        getter encoding : String?
 
         def self.empty : PooledMessage
           new(nil, 0, 0)
         end
 
-        def initialize(@buf : NativeByteBuffer?, @offset : Int32 = 0, @len : Int32 = 0)
+        # Copies `contents`.
+        def self.copy(contents : Bytes, encoding : String? = nil) : PooledMessage
+          return new(contents.dup, encoding) if contents.size <= MAX_SMALL_BYTES
+          buffer = BufferPool.checkout(contents.size)
+          buffer.write(contents)
+          new(buffer, 0, contents.size, encoding)
+        end
+
+        # Takes ownership of `buffer`.
+        def self.take(buffer : NativeByteBuffer, encoding : String? = nil) : PooledMessage
+          return new(buffer, 0, buffer.size, encoding) if buffer.size > MAX_SMALL_BYTES
+          contents = buffer.to_gc_bytes
+          BufferPool.checkin(buffer)
+          new(contents, encoding)
+        end
+
+        def initialize(@buf : NativeByteBuffer?, @offset : Int32 = 0, @len : Int32 = 0, @encoding : String? = nil)
+        end
+
+        protected def initialize(@small : Bytes, @encoding : String?)
+          @buf = nil
+          @offset = 0
+          @len = @small.size
+        end
+
+        # Memory it occupies until it is released.
+        def memory_size : Int64
+          (@buf.try(&.capacity) || @small.size).to_i64 + OVERHEAD
         end
 
         @[AlwaysInline]
@@ -339,8 +518,14 @@ module Arrow
           if b = @buf
             @len == 0 ? Bytes.empty : b.to_slice[@offset, @len]
           else
-            Bytes.empty
+            @small
           end
+        end
+
+        # Payload length in bytes.
+        @[AlwaysInline]
+        def size : Int32
+          @len
         end
 
         def to_gc_bytes : Bytes
@@ -349,6 +534,8 @@ module Arrow
           result = Bytes.new(s.size)
           Intrinsics.memcpy(result.to_unsafe.as(Void*), s.to_unsafe.as(Void*), s.size.to_u64, false)
           result
+        ensure
+          Arrow.keep_alive(self)
         end
 
         def release : Nil
@@ -357,6 +544,9 @@ module Arrow
             @offset = 0
             @len = 0
             BufferPool.checkin(b)
+          else
+            @small = Bytes.empty
+            @len = 0
           end
         end
       end
@@ -408,7 +598,7 @@ module Arrow
             raise Error.new("Invalid zstd compressed frame header")
           elsif declared != CONTENTSIZE_UNKNOWN
             if declared > max_decompressed_bytes.to_u64
-              raise Error.new(
+              raise MessageTooLargeError.new(
                 "Decompressed zstd gRPC payload size #{declared} exceeds max_decompressed_bytes #{max_decompressed_bytes}"
               )
             end
@@ -452,7 +642,7 @@ module Arrow
               if produced > 0
                 total += produced
                 if total > max_decompressed_bytes.to_i64
-                  raise Error.new(
+                  raise MessageTooLargeError.new(
                     "Decompressed zstd gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
                   )
                 end
@@ -561,7 +751,7 @@ module Arrow
               if produced > 0
                 total += produced.to_i64
                 if total > max_decompressed_bytes.to_i64
-                  raise Error.new(
+                  raise MessageTooLargeError.new(
                     "Decompressed gzip gRPC payload exceeds max_decompressed_bytes (#{max_decompressed_bytes})"
                   )
                 end
@@ -965,7 +1155,7 @@ module Arrow
 
                 node = TRIE[idx]
                 next_idx = bit == 0_u8 ? node.left : node.right
-                raise Error.new("Invalid HPACK Huffman code") if next_idx < 0
+                raise CompressionError.new("Invalid HPACK Huffman code") if next_idx < 0
 
                 next_node = TRIE[next_idx]
                 if next_node.sym >= 0_i16
@@ -982,7 +1172,7 @@ module Arrow
 
             if pending_bits > 0
               if pending_bits > 7 || !all_ones
-                raise Error.new("Invalid HPACK Huffman EOS padding")
+                raise CompressionError.new("Invalid HPACK Huffman EOS padding")
               end
             end
 
@@ -1002,7 +1192,7 @@ module Arrow
 
                 node = TRIE[idx]
                 next_idx = bit == 0_u8 ? node.left : node.right
-                raise Error.new("Invalid HPACK Huffman code") if next_idx < 0
+                raise CompressionError.new("Invalid HPACK Huffman code") if next_idx < 0
 
                 next_node = TRIE[next_idx]
                 if next_node.sym >= 0_i16
@@ -1018,7 +1208,7 @@ module Arrow
 
             if pending_bits > 0
               if pending_bits > 7 || !all_ones
-                raise Error.new("Invalid HPACK Huffman EOS padding")
+                raise CompressionError.new("Invalid HPACK Huffman EOS padding")
               end
             end
           end
@@ -1098,47 +1288,54 @@ module Arrow
             ptr = bytes.to_unsafe
             total = bytes.size
             pos = 0
+            list_size = 0
             while pos < total
               b = ptr[pos]
               pos += 1
               if (b & 0x80_u8) != 0_u8
                 # Indexed Header Field (Section 6.1)
                 idx, pos = Hpack.read_int_ptr(ptr, pos, total, b, 7)
-                if pair = lookup(idx)
-                  result[pair[0]] = pair[1]
-                end
+                name, val = lookup!(idx)
               elsif (b & 0x40_u8) != 0_u8
                 # Literal Header Field with Incremental Indexing (Section 6.2.1)
                 idx, pos = Hpack.read_int_ptr(ptr, pos, total, b, 6)
-                name = if idx == 0
-                         s, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
-                         s
-                       else
-                         lookup(idx).try(&.[0]) || ""
-                       end
-                val, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
-                unless name.empty?
-                  insert(name, val)
-                  result[name] = val
-                end
+                name, val, pos = read_literal(ptr, pos, total, idx)
+                insert(name, val)
               elsif (b & 0xE0_u8) == 0x20_u8
                 # Dynamic Table Size Update (Section 6.3)
                 new_size, pos = Hpack.read_int_ptr(ptr, pos, total, b, 5)
+                if new_size > HPACK_TABLE_SIZE
+                  raise CompressionError.new("HPACK dynamic table size update #{new_size} exceeds #{HPACK_TABLE_SIZE}")
+                end
                 update_max_table_size(new_size)
+                next
               else
                 # Literal without Indexing (0x00, Section 6.2.2) or Never Indexed (0x10, Section 6.2.3)
                 idx, pos = Hpack.read_int_ptr(ptr, pos, total, b, 4)
-                name = if idx == 0
-                         s, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
-                         s
-                       else
-                         lookup(idx).try(&.[0]) || ""
-                       end
-                val, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
-                result[name] = val unless name.empty?
+                name, val, pos = read_literal(ptr, pos, total, idx)
               end
+
+              list_size += name.bytesize + val.bytesize + 32
+              if list_size > MAX_HEADER_LIST_BYTES
+                raise ResourceLimitError.new("HTTP/2 header list exceeds #{MAX_HEADER_LIST_BYTES} bytes")
+              end
+              result[name] = val unless name.empty?
             end
             result
+          end
+
+          private def read_literal(ptr : Pointer(UInt8), pos : Int32, total : Int32, idx : Int32) : {String, String, Int32}
+            if idx == 0
+              name, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
+            else
+              name = lookup!(idx)[0]
+            end
+            val, pos = Hpack.read_hpack_string_ptr(ptr, pos, total)
+            {name, val, pos}
+          end
+
+          private def lookup!(index : Int32) : {String, String}
+            lookup(index) || raise CompressionError.new("Invalid HPACK header table index: #{index}")
           end
 
           def lookup(index : Int32) : {String, String}?
@@ -1273,13 +1470,13 @@ module Arrow
         end
 
         def read_hpack_string_ptr(ptr : Pointer(UInt8), pos : Int32, total : Int32) : {String, Int32}
-          raise Error.new("Unexpected EOF in HPACK string") if pos >= total
+          raise CompressionError.new("Unexpected EOF in HPACK string") if pos >= total
           first = ptr[pos]
           pos += 1
           huffman = (first & 0x80_u8) != 0_u8
           len, pos = read_int_ptr(ptr, pos, total, first, 7)
           return {"", pos} if len == 0
-          raise Error.new("Unexpected EOF in HPACK string") if pos + len > total
+          raise CompressionError.new("Unexpected EOF in HPACK string") if len > total - pos
           str = if huffman
                   Huffman.decode(Slice.new(ptr + pos, len))
                 elsif interned = intern_hpack_slice(ptr + pos, len)
@@ -1295,21 +1492,23 @@ module Arrow
           val = (first & max_prefix.to_u8).to_i32
           return {val, pos} if val < max_prefix
 
+          acc = val.to_i64
           m = 0
           loop do
-            raise Error.new("Unexpected EOF in HPACK integer") if pos >= total
+            raise CompressionError.new("Unexpected EOF in HPACK integer") if pos >= total
             b = ptr[pos]
             pos += 1
-            raise Error.new("HPACK integer overflow") if m > 28
-            val += ((b & 0x7F_u8).to_i32 << m)
+            raise CompressionError.new("HPACK integer overflow") if m > 28
+            acc += (b & 0x7F_u8).to_i64 << m
             break if (b & 0x80_u8) == 0_u8
             m += 7
           end
-          {val, pos}
+          raise CompressionError.new("HPACK integer overflow") if acc > Int32::MAX.to_i64
+          {acc.to_i32, pos}
         end
 
         def read_hpack_string(io : IO) : String
-          first = io.read_byte || raise Error.new("Unexpected EOF in HPACK string")
+          first = io.read_byte || raise CompressionError.new("Unexpected EOF in HPACK string")
           huffman = (first & 0x80_u8) != 0_u8
           len = read_int(io, first, 7)
           return "" if len == 0
@@ -1331,15 +1530,17 @@ module Arrow
           val = (first & max_prefix.to_u8).to_i32
           return val if val < max_prefix
 
+          acc = val.to_i64
           m = 0
           loop do
-            b = io.read_byte || raise Error.new("Unexpected EOF in HPACK integer")
-            raise Error.new("HPACK integer overflow") if m > 28
-            val += ((b & 0x7F_u8).to_i32 << m)
+            b = io.read_byte || raise CompressionError.new("Unexpected EOF in HPACK integer")
+            raise CompressionError.new("HPACK integer overflow") if m > 28
+            acc += (b & 0x7F_u8).to_i64 << m
             break if (b & 0x80_u8) == 0_u8
             m += 7
           end
-          val
+          raise CompressionError.new("HPACK integer overflow") if acc > Int32::MAX.to_i64
+          acc.to_i32
         end
 
         private def write_hpack_string(io : IO, str : String) : Nil
@@ -1406,6 +1607,9 @@ module Arrow
         unless payload.size % 6 == 0
           raise FrameSizeError.new("SETTINGS payload size #{payload.size} is not a multiple of 6")
         end
+        if payload.size > MAX_SETTINGS_ENTRIES * 6
+          raise ResourceLimitError.new("SETTINGS frame with #{payload.size // 6} entries")
+        end
         entries = Array({UInt16, UInt32}).new(payload.size // 6)
         pos = 0
         while pos < payload.size
@@ -1426,6 +1630,11 @@ module Arrow
       end
 
       # :nodoc:
+      def self.validate_ping(frame : Frame) : Nil
+        raise FrameSizeError.new("PING payload size must be 8, got #{frame.payload.size}") unless frame.payload.size == 8
+      end
+
+      # :nodoc:
       def self.parse_rst_stream(payload : Bytes) : UInt32
         unless payload.size == 4
           raise FrameSizeError.new("RST_STREAM payload size must be 4, got #{payload.size}")
@@ -1434,8 +1643,7 @@ module Arrow
       end
 
       # :nodoc:
-      def self.write_frame_unflushed(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, payload : Bytes) : Nil
-        len = payload.size
+      def self.write_frame_header_unflushed(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, len : Int32) : Nil
         hdr = uninitialized UInt8[9]
         hdr[0] = ((len >> 16) & 0xFF).to_u8
         hdr[1] = ((len >> 8) & 0xFF).to_u8
@@ -1448,7 +1656,12 @@ module Arrow
         hdr[7] = ((sid >> 8) & 0xFF).to_u8
         hdr[8] = (sid & 0xFF).to_u8
         io.write(hdr.to_slice)
-        io.write(payload) if len > 0
+      end
+
+      # :nodoc:
+      def self.write_frame_unflushed(io : IO, type : UInt8, flags : UInt8, stream_id : UInt32, payload : Bytes) : Nil
+        write_frame_header_unflushed(io, type, flags, stream_id, payload.size)
+        io.write(payload) unless payload.empty?
       end
 
       # :nodoc:
@@ -1460,19 +1673,7 @@ module Arrow
         part1 : Bytes,
         part2 : Bytes,
       ) : Nil
-        len = part1.size + part2.size
-        hdr = uninitialized UInt8[9]
-        hdr[0] = ((len >> 16) & 0xFF).to_u8
-        hdr[1] = ((len >> 8) & 0xFF).to_u8
-        hdr[2] = (len & 0xFF).to_u8
-        hdr[3] = type
-        hdr[4] = flags
-        sid = stream_id & 0x7FFF_FFFF_u32
-        hdr[5] = ((sid >> 24) & 0xFF).to_u8
-        hdr[6] = ((sid >> 16) & 0xFF).to_u8
-        hdr[7] = ((sid >> 8) & 0xFF).to_u8
-        hdr[8] = (sid & 0xFF).to_u8
-        io.write(hdr.to_slice)
+        write_frame_header_unflushed(io, type, flags, stream_id, part1.size + part2.size)
         io.write(part1) unless part1.empty?
         io.write(part2) unless part2.empty?
       end
@@ -1537,10 +1738,12 @@ module Arrow
         io : IO,
         scratch : NativeByteBuffer,
         max_frame_size : Int32 = MAX_MAX_FRAME_SIZE.to_i32,
+        activity : ConnectionActivity? = nil,
       ) : Frame?
         hdr = uninitialized UInt8[9]
         n = io.read(hdr.to_slice)
         return nil if n == 0
+        activity.try(&.begin_frame)
         io.read_fully(hdr.to_slice[n..]) if n < 9
 
         len = (hdr[0].to_i32 << 16) | (hdr[1].to_i32 << 8) | hdr[2].to_i32
@@ -1552,13 +1755,21 @@ module Arrow
         sid = ((hdr[5].to_u32 & 0x7F_u32) << 24) | (hdr[6].to_u32 << 16) | (hdr[7].to_u32 << 8) | hdr[8].to_u32
 
         if len == 0
+          activity.try(&.end_frame)
           return Frame.new(type, flags, sid, Bytes.empty)
         end
 
         scratch.clear
         dst = scratch.writable_slice(len)[0, len]
-        io.read_fully(dst)
+        rest = dst
+        until rest.empty?
+          n = io.read(rest)
+          raise IO::EOFError.new if n == 0
+          rest += n
+          activity.try(&.touch)
+        end
         scratch.advance(len)
+        activity.try(&.end_frame)
         Frame.new(type, flags, sid, dst)
       end
 
@@ -1651,7 +1862,7 @@ module Arrow
                  raise UnsupportedError.new("Unsupported gRPC compression encoding: #{compression.inspect}")
                end
 
-        framed = Bytes.new(5 + body.size)
+        framed = Bytes.new(framed_size(body.size))
         framed[0] = compressed_flag
         IO::ByteFormat::BigEndian.encode(body.size.to_u32, framed[1, 4])
         body.copy_to(framed + 5) if body.size > 0
@@ -1698,10 +1909,136 @@ module Arrow
         @peer_max_concurrent_streams : UInt32 = UInt32::MAX
         @stream_windows = {} of UInt32 => Int64
         @reset_streams = Set(UInt32).new
+        # Streams whose deadline has passed: only their trailers may still be sent.
+        @expired_streams = Set(UInt32).new
         @waiters = [] of Channel(Nil)
         @closed = Atomic(Bool).new(false)
+        @control_mutex = Sync::Mutex.new
+        @control_buf = IO::Memory.new(256)
+        @control_spare = IO::Memory.new(256)
+        @control_notify = Channel(Nil).new(1)
+        @control_fiber_started = false
+        @control_writing = false
+        @settings_pending = false
+        # Last value of each peer setting that is not in effect yet.
+        @pending_settings = {} of UInt16 => UInt32
+        # Invoked after peer SETTINGS took effect.
+        property on_settings_applied : Proc(Nil)? = nil
+        @open_streams = Set(UInt32).new
+
+        # Number of registered streams on which this side has not yet sent END_STREAM trailers.
+        def open_stream_count : Int32
+          @fc_mutex.synchronize { @open_streams.size }
+        end
 
         def initialize(@io : IO, @write_timeout : Time::Span? = nil)
+        end
+
+        # Queues a control frame (SETTINGS/PING ACK, WINDOW_UPDATE, RST_STREAM, GOAWAY) for the
+        # connection's control-writer fiber.
+        #
+        # Connection reader fibers MUST use this instead of the synchronous `write_*` methods:
+        # a reader that blocks on the write mutex or on a full socket stops draining its peer,
+        # and two such peers with traffic in both directions deadlock each other.
+        def enqueue_control(& : IO ->) : Nil
+          start_fiber = false
+          @control_mutex.synchronize do
+            return if @closed.get
+            yield @control_buf
+            if @control_buf.bytesize > MAX_PENDING_CONTROL_BYTES
+              raise ResourceLimitError.new("Peer is not reading HTTP/2 control frames")
+            end
+            unless @control_fiber_started
+              @control_fiber_started = true
+              start_fiber = true
+            end
+          end
+          spawn(name: "flight-control-writer") { run_control_writer } if start_fiber
+          select
+          when @control_notify.send(nil)
+          else
+          end
+        rescue Channel::ClosedError
+          # Connection closed concurrently
+        end
+
+        def enqueue_window_update(stream_id : UInt32, increment : UInt32) : Nil
+          enqueue_control { |io| H2Grpc.write_window_update(io, stream_id, increment) }
+        end
+
+        def enqueue_ping_ack(payload : Bytes) : Nil
+          enqueue_control { |io| H2Grpc.write_frame(io, FRAME_PING, FLAG_ACK, 0_u32, payload) }
+        end
+
+        # Asks the peer for a PING ACK, which any live peer sends.
+        def enqueue_ping(payload : Bytes) : Nil
+          enqueue_control { |io| H2Grpc.write_frame(io, FRAME_PING, 0_u8, 0_u32, payload) }
+        end
+
+        def enqueue_rst_stream(stream_id : UInt32, error_code : UInt32) : Nil
+          enqueue_control { |io| H2Grpc.write_rst_stream(io, stream_id, error_code) }
+        end
+
+        # Queues a final `GOAWAY` and gives it `timeout` to reach the socket, so closing a
+        # connection never hangs behind a peer that stopped reading.
+        def goaway_and_drain(last_stream_id : UInt32, error_code : UInt32, timeout : Time::Span = 100.milliseconds) : Nil
+          enqueue_control { |io| H2Grpc.write_goaway(io, last_stream_id, error_code) }
+          deadline = Time.instant + timeout
+          until @closed.get || @control_mutex.synchronize { @control_buf.bytesize == 0 && !@control_writing }
+            break if Time.instant >= deadline
+            sleep 100.microseconds
+          end
+        rescue ResourceLimitError
+          # The control queue is already backlogged: the peer would not read the GOAWAY either
+        end
+
+        # Invoked once when a socket write fails: the outbound frame may be truncated, so the
+        # transport is unusable and its owner must close it.
+        property on_broken : Proc(Nil)? = nil
+
+        private def locked_write(&) : Nil
+          @write_mutex.synchronize { yield }
+        rescue ex : IO::Error | OpenSSL::SSL::Error
+          unless @closed.get
+            close
+            @on_broken.try(&.call)
+          end
+          raise ex
+        end
+
+        private def run_control_writer : Nil
+          while @control_notify.receive?.nil? && !@closed.get
+            settings : Array({UInt16, UInt32})? = nil
+            batch = @control_mutex.synchronize do
+              pending = @control_buf
+              next nil if pending.bytesize == 0
+              if @settings_pending
+                @settings_pending = false
+                settings = @pending_settings.to_a
+                @pending_settings.clear
+              end
+              @control_buf = @control_spare
+              @control_spare = pending
+              @control_writing = true
+              pending
+            end
+            next unless batch
+            locked_write do
+              settings.try { |entries| on_peer_settings(entries) }
+              @io.write(batch.to_slice)
+              @io.flush
+            end
+            @on_settings_applied.try(&.call) if settings
+            @control_mutex.synchronize do
+              batch.clear
+              @control_writing = false
+            end
+          end
+        rescue IO::Error | OpenSSL::SSL::Error
+          # The connection reader observes the broken transport and tears the connection down.
+        rescue ex : FlowControlError | ProtocolError
+          close
+          @on_broken.try(&.call)
         end
 
         def conn_send_window : Int64
@@ -1731,26 +2068,46 @@ module Arrow
         def close : Nil
           return if @closed.swap(true)
           @fc_mutex.synchronize { wake_waiters_locked }
+          @control_notify.close
         end
 
         def register_stream(stream_id : UInt32) : Nil
           @fc_mutex.synchronize do
             @stream_windows[stream_id] ||= @peer_initial_window
+            @open_streams.add(stream_id)
             @reset_streams.delete(stream_id)
           end
         end
 
+        def stream_reset?(stream_id : UInt32) : Bool
+          @fc_mutex.synchronize { @reset_streams.includes?(stream_id) }
+        end
+
         def finish_stream(stream_id : UInt32) : Nil
           @fc_mutex.synchronize do
-            @stream_windows.delete(stream_id)
+            @open_streams.delete(stream_id)
             @reset_streams.delete(stream_id)
+            @expired_streams.delete(stream_id)
+            # A fiber may still be waiting for the stream's window
+            wake_waiters_locked if @stream_windows.delete(stream_id)
           end
         end
 
         def on_stream_reset(stream_id : UInt32) : Nil
           @fc_mutex.synchronize do
+            # Late frames for finished streams must not accumulate per-stream state.
+            return unless @stream_windows.delete(stream_id)
+            @open_streams.delete(stream_id)
             @reset_streams.add(stream_id)
-            @stream_windows.delete(stream_id)
+            wake_waiters_locked
+          end
+        end
+
+        # Makes whoever sends messages on `stream_id`, or waits to, fail with a `TimeoutError`.
+        def expire_stream(stream_id : UInt32) : Nil
+          @fc_mutex.synchronize do
+            return unless @stream_windows.has_key?(stream_id)
+            @expired_streams.add(stream_id)
             wake_waiters_locked
           end
         end
@@ -1765,7 +2122,7 @@ module Arrow
               end
               @conn_send_window = new_win
             else
-              cur = @stream_windows[stream_id]? || @peer_initial_window
+              return unless cur = @stream_windows[stream_id]?
               new_win = cur + increment.to_i64
               if new_win > MAX_WINDOW_SIZE
                 raise FlowControlError.new("Stream #{stream_id} send window overflow: #{new_win}")
@@ -1773,6 +2130,34 @@ module Arrow
               @stream_windows[stream_id] = new_win
             end
             wake_waiters_locked
+          end
+        end
+
+        # Validates peer SETTINGS and queues them to be applied and acknowledged by the
+        # control-writer fiber (see `#write_segments`).
+        def enqueue_peer_settings(entries : Array({UInt16, UInt32})) : Nil
+          entries.each do |id, val|
+            case id
+            when SETTINGS_INITIAL_WINDOW
+              if val.to_i64 > MAX_WINDOW_SIZE
+                raise FlowControlError.new("SETTINGS_INITIAL_WINDOW_SIZE exceeds 2^31-1: #{val}")
+              end
+            when SETTINGS_MAX_FRAME_SIZE
+              if val < MIN_MAX_FRAME_SIZE || val > MAX_MAX_FRAME_SIZE
+                raise ProtocolError.new("Invalid peer SETTINGS_MAX_FRAME_SIZE: #{val}")
+              end
+            end
+          end
+          enqueue_control do |io|
+            entries.each do |id, val|
+              case id
+              when SETTINGS_INITIAL_WINDOW, SETTINGS_MAX_FRAME_SIZE, SETTINGS_MAX_CONCURRENT_STREAMS
+                @pending_settings[id] = val
+              end
+            end
+            # Applied even if none of the entries matters: they tell a client that the server is there
+            @settings_pending = true
+            H2Grpc.write_settings_ack(io)
           end
         end
 
@@ -1811,7 +2196,7 @@ module Arrow
           max_concurrent_streams : UInt32? = DEFAULT_MAX_CONCURRENT_STREAMS,
           max_frame_size : UInt32? = nil,
         ) : Nil
-          @write_mutex.synchronize do
+          locked_write do
             @io.write(PREFACE)
             H2Grpc.write_settings(
               @io,
@@ -1828,7 +2213,7 @@ module Arrow
           max_concurrent_streams : UInt32? = DEFAULT_MAX_CONCURRENT_STREAMS,
           max_frame_size : UInt32? = nil,
         ) : Nil
-          @write_mutex.synchronize do
+          locked_write do
             H2Grpc.write_settings(
               @io,
               initial_window: initial_window,
@@ -1840,20 +2225,20 @@ module Arrow
         end
 
         def write_settings_ack : Nil
-          @write_mutex.synchronize { H2Grpc.write_settings_ack(@io) }
+          locked_write { H2Grpc.write_settings_ack(@io) }
         end
 
         def write_ping_ack(payload : Bytes) : Nil
-          @write_mutex.synchronize { H2Grpc.write_frame(@io, FRAME_PING, FLAG_ACK, 0_u32, payload) }
+          locked_write { H2Grpc.write_frame(@io, FRAME_PING, FLAG_ACK, 0_u32, payload) }
         end
 
         def write_window_update(stream_id : UInt32, increment : UInt32) : Nil
           return if increment == 0_u32
-          @write_mutex.synchronize { H2Grpc.write_window_update(@io, stream_id, increment) }
+          locked_write { H2Grpc.write_window_update(@io, stream_id, increment) }
         end
 
         def write_rst_stream(stream_id : UInt32, error_code : UInt32 = ERR_CANCEL) : Nil
-          @write_mutex.synchronize { H2Grpc.write_rst_stream(@io, stream_id, error_code) }
+          locked_write { H2Grpc.write_rst_stream(@io, stream_id, error_code) }
         end
 
         def write_goaway(
@@ -1861,13 +2246,13 @@ module Arrow
           error_code : UInt32 = ERR_NO_ERROR,
           debug : Bytes = Bytes.empty,
         ) : Nil
-          @write_mutex.synchronize { H2Grpc.write_goaway(@io, last_stream_id, error_code, debug) }
+          locked_write { H2Grpc.write_goaway(@io, last_stream_id, error_code, debug) }
         end
 
         # Writes HEADERS (splitting into CONTINUATION frames if exceeding peer max_frame_size).
         def write_headers(stream_id : UInt32, header_block : Bytes, end_stream : Bool = false) : Nil
           max_sz = peer_max_frame_size
-          @write_mutex.synchronize do
+          locked_write do
             write_headers_locked(stream_id, header_block, end_stream, max_sz)
             @io.flush
           end
@@ -1875,37 +2260,36 @@ module Arrow
 
         # Writes HEADERS + a single gRPC message atomically in one flushed TCP write
         # (fast path for unary/DoGet requests and response headers + schema).
+        #
+        # Without `wait`, returns `false` instead of waiting for flow-control window: the message is
+        # still to be sent then, the HEADERS are not.
         def write_headers_and_grpc_message(
           stream_id : UInt32,
           header_block : Bytes,
           proto_bytes : Bytes,
           end_stream : Bool = false,
           compression : String? = nil,
-        ) : Nil
+          wait : Bool = true,
+        ) : Bool
+          sent = false
           with_prepared_grpc_body(proto_bytes, compression) do |compressed_flag, body|
-            total_len = 5 + body.size
-            max_sz = peer_max_frame_size
-
-            if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
-              grpc_hdr = uninitialized UInt8[5]
-              grpc_hdr[0] = compressed_flag
-              IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
-              data_flags = end_stream ? FLAG_END_STREAM : 0_u8
-              @write_mutex.synchronize do
-                write_headers_locked(stream_id, header_block, false, max_sz)
+            total_len = H2Grpc.framed_size(body.size)
+            locked_write do
+              write_headers_locked(stream_id, header_block, false, peer_max_frame_size)
+              if try_reserve_send_window_exact(stream_id, total_len)
+                grpc_hdr = uninitialized UInt8[5]
+                grpc_hdr[0] = compressed_flag
+                IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
+                data_flags = end_stream ? FLAG_END_STREAM : 0_u8
                 H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, data_flags, stream_id, grpc_hdr.to_slice, body)
-                @io.flush
+                sent = true
               end
-              next
-            end
-
-            # Fallback when payload exceeds peer_max_frame_size or available flow-control window
-            @write_mutex.synchronize do
-              write_headers_locked(stream_id, header_block, false, max_sz)
               @io.flush
             end
-            write_grpc_body(stream_id, compressed_flag, body, end_stream: end_stream)
+            # Fallback when payload exceeds peer_max_frame_size or available flow-control window
+            write_grpc_body(stream_id, compressed_flag, body, end_stream: end_stream) if !sent && wait
           end
+          sent || wait
         end
 
         # Writes response HEADERS + single gRPC message + trailer HEADERS(END_STREAM)
@@ -1918,26 +2302,22 @@ module Arrow
           compression : String? = nil,
         ) : Nil
           with_prepared_grpc_body(proto_bytes, compression) do |compressed_flag, body|
-            total_len = 5 + body.size
-            max_sz = peer_max_frame_size
-
-            if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
-              grpc_hdr = uninitialized UInt8[5]
-              grpc_hdr[0] = compressed_flag
-              IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
-              @write_mutex.synchronize do
-                write_headers_locked(stream_id, resp_headers, false, max_sz)
+            total_len = H2Grpc.framed_size(body.size)
+            sent = false
+            locked_write do
+              max_sz = peer_max_frame_size
+              write_headers_locked(stream_id, resp_headers, false, max_sz)
+              if try_reserve_send_window_exact(stream_id, total_len)
+                grpc_hdr = uninitialized UInt8[5]
+                grpc_hdr[0] = compressed_flag
+                IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
                 H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, 0_u8, stream_id, grpc_hdr.to_slice, body)
                 write_headers_locked(stream_id, trailers, true, max_sz)
-                @io.flush
+                sent = true
               end
-              next
-            end
-
-            @write_mutex.synchronize do
-              write_headers_locked(stream_id, resp_headers, false, max_sz)
               @io.flush
             end
+            next if sent
             write_grpc_body(stream_id, compressed_flag, body, end_stream: false)
             write_headers(stream_id, trailers, end_stream: true)
           end
@@ -1952,7 +2332,6 @@ module Arrow
           trailers : Bytes,
           compression : String? = nil,
         ) : Nil
-          max_sz = peer_max_frame_size
           owned_bufs : Array(NativeByteBuffer)? = nil
           begin
             prepared = Array({UInt8, Bytes}).new(proto_messages.size) do |i|
@@ -1963,34 +2342,33 @@ module Arrow
               end
               {cflag, body}
             end
-            total_data = 0
-            all_fit_frame = true
+            total_data = 0_i64
+            largest = 0
             prepared.each do |_, body|
-              fl = 5 + body.size
-              all_fit_frame = false if fl > max_sz
-              total_data += fl
+              framed = H2Grpc.framed_size(body.size)
+              largest = Math.max(largest, framed)
+              total_data += framed
             end
 
-            if all_fit_frame && (total_data == 0 || try_reserve_send_window_exact(stream_id, total_data))
-              grpc_hdr = uninitialized UInt8[5]
-              @write_mutex.synchronize do
-                write_headers_locked(stream_id, resp_headers, false, max_sz)
+            sent = false
+            locked_write do
+              max_sz = peer_max_frame_size
+              write_headers_locked(stream_id, resp_headers, false, max_sz)
+              if try_reserve_send_window_exact(stream_id, total_data, largest)
+                grpc_hdr = uninitialized UInt8[5]
                 prepared.each do |cflag, body|
                   grpc_hdr[0] = cflag
                   IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
                   H2Grpc.write_frame_two_parts_unflushed(@io, FRAME_DATA, 0_u8, stream_id, grpc_hdr.to_slice, body)
                 end
                 write_headers_locked(stream_id, trailers, true, max_sz)
-                @io.flush
+                sent = true
               end
-              return
-            end
-
-            # Fallback: stream individually with full flow control
-            @write_mutex.synchronize do
-              write_headers_locked(stream_id, resp_headers, false, max_sz)
               @io.flush
             end
+            return if sent
+
+            # Fallback: stream individually with full flow control
             prepared.each do |cflag, body|
               write_grpc_body(stream_id, cflag, body, end_stream: false)
             end
@@ -2009,20 +2387,22 @@ module Arrow
           data_body : Bytes,
           end_stream : Bool = false,
           compression : String? = nil,
+          app_metadata : Bytes = Bytes.empty,
         ) : Nil
           if compression.nil? || compression.empty? || compression == "identity"
-            write_uncompressed_flight_data(stream_id, data_header, data_body, end_stream)
+            write_uncompressed_flight_data(stream_id, data_header, data_body, end_stream, app_metadata)
             return
           end
 
           # Assemble FlightData protobuf into pooled off-GC buffer, then compress into
           # a second pooled off-GC buffer (zero GC allocations).
-          est = data_header.size + data_body.size + 16
+          est = H2Grpc.framed_size(data_header.size.to_i64 + app_metadata.size + data_body.size + 24)
           BufferPool.with_buffer(est) do |proto_buf|
-            encode_flight_data_proto_into(proto_buf, data_header, data_body)
+            encode_flight_data_proto_into(proto_buf, data_header, data_body, app_metadata)
             with_prepared_grpc_body(proto_buf.to_slice, compression) do |cflag, body|
               write_grpc_body(stream_id, cflag, body, end_stream: end_stream)
             end
+            nil
           end
         end
 
@@ -2040,39 +2420,33 @@ module Arrow
             tag2_buf = uninitialized UInt8[8]
             tag1000_buf = uninitialized UInt8[8]
             tag2_len, tag1000_len = encode_flight_data_tags(data_header.size, data_body.size, tag2_buf.to_slice, tag1000_buf.to_slice)
-            proto_len = tag2_len + data_header.size + tag1000_len + data_body.size
-            total_len = 5 + proto_len
-            max_sz = peer_max_frame_size
-
-            if total_len <= max_sz && try_reserve_send_window_exact(stream_id, total_len)
-              grpc_hdr = uninitialized UInt8[5]
-              grpc_hdr[0] = 0_u8
-              IO::ByteFormat::BigEndian.encode(proto_len.to_u32, grpc_hdr.to_slice[1, 4])
-              data_flags = end_stream ? FLAG_END_STREAM : 0_u8
-              @write_mutex.synchronize do
-                write_headers_locked(stream_id, header_block, false, max_sz)
+            total_len = H2Grpc.framed_size(tag2_len.to_i64 + data_header.size + tag1000_len + data_body.size)
+            proto_len = total_len - 5
+            sent = false
+            locked_write do
+              write_headers_locked(stream_id, header_block, false, peer_max_frame_size)
+              if try_reserve_send_window_exact(stream_id, total_len)
+                grpc_hdr = uninitialized UInt8[5]
+                grpc_hdr[0] = 0_u8
+                IO::ByteFormat::BigEndian.encode(proto_len.to_u32, grpc_hdr.to_slice[1, 4])
                 write_flight_data_frame_locked(
-                  data_flags, stream_id, grpc_hdr.to_slice,
+                  end_stream ? FLAG_END_STREAM : 0_u8, stream_id, grpc_hdr.to_slice,
                   tag2_buf.to_slice[0, tag2_len], data_header,
                   tag1000_buf.to_slice[0, tag1000_len], data_body
                 )
-                @io.flush
+                sent = true
               end
-              return
-            end
-
-            @write_mutex.synchronize do
-              write_headers_locked(stream_id, header_block, false, max_sz)
               @io.flush
             end
-            write_uncompressed_flight_data(stream_id, data_header, data_body, end_stream)
+            write_uncompressed_flight_data(stream_id, data_header, data_body, end_stream) unless sent
             return
           end
 
-          est = data_header.size + data_body.size + 16
+          est = H2Grpc.framed_size(data_header.size.to_i64 + data_body.size + 16)
           BufferPool.with_buffer(est) do |proto_buf|
             encode_flight_data_proto_into(proto_buf, data_header, data_body)
             write_headers_and_grpc_message(stream_id, header_block, proto_buf.to_slice, end_stream: end_stream, compression: compression)
+            nil
           end
         end
 
@@ -2086,24 +2460,25 @@ module Arrow
           compression : String? = nil,
         ) : Nil
           if compression.nil? || compression.empty? || compression == "identity"
-            max_sz = peer_max_frame_size
-            total_data = 0
-            all_fit = true
+            total_data = 0_i64
+            largest = 0
             tag2_buf = uninitialized UInt8[8]
             tag1000_buf = uninitialized UInt8[8]
 
             messages.each do |dh, db|
               t2, t1000 = encode_flight_data_tags(dh.size, db.size, tag2_buf.to_slice, tag1000_buf.to_slice)
-              fl = 5 + t2 + dh.size + t1000 + db.size
-              all_fit = false if fl > max_sz
+              fl = H2Grpc.framed_size(t2.to_i64 + dh.size + t1000 + db.size)
+              largest = Math.max(largest, fl)
               total_data += fl
             end
 
-            if all_fit && (total_data == 0 || try_reserve_send_window_exact(stream_id, total_data))
-              grpc_hdr = uninitialized UInt8[5]
-              grpc_hdr[0] = 0_u8
-              @write_mutex.synchronize do
-                write_headers_locked(stream_id, resp_headers, false, max_sz)
+            sent = false
+            locked_write do
+              max_sz = peer_max_frame_size
+              write_headers_locked(stream_id, resp_headers, false, max_sz)
+              if try_reserve_send_window_exact(stream_id, total_data, largest)
+                grpc_hdr = uninitialized UInt8[5]
+                grpc_hdr[0] = 0_u8
                 messages.each do |dh, db|
                   t2, t1000 = encode_flight_data_tags(dh.size, db.size, tag2_buf.to_slice, tag1000_buf.to_slice)
                   proto_len = t2 + dh.size + t1000 + db.size
@@ -2115,15 +2490,12 @@ module Arrow
                   )
                 end
                 write_headers_locked(stream_id, trailers, true, max_sz)
-                @io.flush
+                sent = true
               end
-              return
-            end
-
-            @write_mutex.synchronize do
-              write_headers_locked(stream_id, resp_headers, false, max_sz)
               @io.flush
             end
+            return if sent
+
             messages.each do |dh, db|
               write_uncompressed_flight_data(stream_id, dh, db, false)
             end
@@ -2136,7 +2508,7 @@ module Arrow
           begin
             proto_slices = Array(Bytes).new(messages.size)
             messages.each do |dh, db|
-              buf = BufferPool.checkout(dh.size + db.size + 16)
+              buf = BufferPool.checkout(H2Grpc.framed_size(dh.size.to_i64 + db.size + 16))
               owned_bufs << buf
               encode_flight_data_proto_into(buf, dh, db)
               proto_slices << buf.to_slice
@@ -2199,12 +2571,29 @@ module Arrow
           {t2, t1000}
         end
 
-        private def encode_flight_data_proto_into(buf : NativeByteBuffer, data_header : Bytes, data_body : Bytes) : Nil
+        # Tag and length of `FlightData.app_metadata` (field 3), or nothing if it is empty.
+        private def encode_app_metadata_tag(len : Int32, buf : Bytes) : Bytes
+          return Bytes.empty if len == 0
+          buf[0] = 0x1A_u8 # (3 << 3) | WIRE_LEN(2)
+          buf[0, write_varint_slice(len.to_u64, buf, 1)]
+        end
+
+        private def encode_flight_data_proto_into(
+          buf : NativeByteBuffer,
+          data_header : Bytes,
+          data_body : Bytes,
+          app_metadata : Bytes = Bytes.empty,
+        ) : Nil
           tag2_buf = uninitialized UInt8[8]
           tag1000_buf = uninitialized UInt8[8]
           t2, t1000 = encode_flight_data_tags(data_header.size, data_body.size, tag2_buf.to_slice, tag1000_buf.to_slice)
           buf.write(tag2_buf.to_slice[0, t2]) if t2 > 0
           buf.write(data_header) unless data_header.empty?
+          unless app_metadata.empty?
+            tag3_buf = uninitialized UInt8[8]
+            buf.write(encode_app_metadata_tag(app_metadata.size, tag3_buf.to_slice))
+            buf.write(app_metadata)
+          end
           buf.write(tag1000_buf.to_slice[0, t1000]) if t1000 > 0
           buf.write(data_body) unless data_body.empty?
         end
@@ -2219,18 +2608,7 @@ module Arrow
           data_body : Bytes,
         ) : Nil
           len = grpc_hdr.size + tag2.size + data_header.size + tag1000.size + data_body.size
-          hdr = uninitialized UInt8[9]
-          hdr[0] = ((len >> 16) & 0xFF).to_u8
-          hdr[1] = ((len >> 8) & 0xFF).to_u8
-          hdr[2] = (len & 0xFF).to_u8
-          hdr[3] = FRAME_DATA
-          hdr[4] = flags
-          sid = stream_id & 0x7FFF_FFFF_u32
-          hdr[5] = ((sid >> 24) & 0xFF).to_u8
-          hdr[6] = ((sid >> 16) & 0xFF).to_u8
-          hdr[7] = ((sid >> 8) & 0xFF).to_u8
-          hdr[8] = (sid & 0xFF).to_u8
-          @io.write(hdr.to_slice)
+          H2Grpc.write_frame_header_unflushed(@io, FRAME_DATA, flags, stream_id, len)
           @io.write(grpc_hdr)
           @io.write(tag2) unless tag2.empty?
           @io.write(data_header) unless data_header.empty?
@@ -2243,87 +2621,65 @@ module Arrow
           data_header : Bytes,
           data_body : Bytes,
           end_stream : Bool,
+          app_metadata : Bytes = Bytes.empty,
         ) : Nil
           tag2_buf = uninitialized UInt8[8]
+          tag3_buf = uninitialized UInt8[8]
           tag1000_buf = uninitialized UInt8[8]
+          tag3 = encode_app_metadata_tag(app_metadata.size, tag3_buf.to_slice)
           t2, t1000 = encode_flight_data_tags(data_header.size, data_body.size, tag2_buf.to_slice, tag1000_buf.to_slice)
           tag2 = tag2_buf.to_slice[0, t2]
           tag1000 = tag1000_buf.to_slice[0, t1000]
-          proto_len = t2 + data_header.size + t1000 + data_body.size
-          total = 5 + proto_len
+          total = H2Grpc.framed_size(t2.to_i64 + data_header.size + tag3.size + app_metadata.size + t1000 + data_body.size)
+          proto_len = total - 5
 
           grpc_hdr = uninitialized UInt8[5]
           grpc_hdr[0] = 0_u8
           IO::ByteFormat::BigEndian.encode(proto_len.to_u32, grpc_hdr.to_slice[1, 4])
 
-          # Fast path: entire FlightData fits in a single HTTP/2 DATA frame
-          max_sz = peer_max_frame_size
-          if total <= max_sz && try_reserve_send_window_exact(stream_id, total)
-            flags = end_stream ? FLAG_END_STREAM : 0_u8
-            @write_mutex.synchronize do
-              write_flight_data_frame_locked(flags, stream_id, grpc_hdr.to_slice, tag2, data_header, tag1000, data_body)
-              @io.flush
-            end
-            return
-          end
+          segments = StaticArray[grpc_hdr.to_slice, tag2, data_header, tag3, app_metadata, tag1000, data_body]
+          write_segments(stream_id, segments.to_slice, total, end_stream)
+        end
 
-          # Multi-frame path: stream the 5 logical segments across flow-controlled DATA frames
-          # without copying `data_body`!
-          segments = StaticArray(Bytes, 5).new(Bytes.empty)
-          segments[0] = grpc_hdr.to_slice
-          segments[1] = tag2
-          segments[2] = data_header
-          segments[3] = tag1000
-          segments[4] = data_body
-
+        # Streams the concatenation of `segments` (`total` bytes) as flow-controlled DATA frames
+        # without copying them.
+        #
+        # Window reservation and the frame it pays for happen under one hold of the write mutex:
+        # a peer SETTINGS change is applied and acknowledged under the same mutex, so no frame
+        # sized by the old limits can follow the ACK.
+        private def write_segments(stream_id : UInt32, segments : Slice(Bytes), total : Int32, end_stream : Bool) : Nil
           seg_idx = 0
           seg_off = 0
           remaining = total
 
           while remaining > 0
-            chunk_len = try_reserve_send_window(stream_id, remaining)
-            if chunk_len == 0
-              @write_mutex.synchronize { @io.flush } if remaining < total
-              chunk_len = reserve_send_window(stream_id, remaining)
-            end
-            is_last = (chunk_len == remaining)
-            flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
-
-            hdr = uninitialized UInt8[9]
-            hdr[0] = ((chunk_len >> 16) & 0xFF).to_u8
-            hdr[1] = ((chunk_len >> 8) & 0xFF).to_u8
-            hdr[2] = (chunk_len & 0xFF).to_u8
-            hdr[3] = FRAME_DATA
-            hdr[4] = flags
-            sid = stream_id & 0x7FFF_FFFF_u32
-            hdr[5] = ((sid >> 24) & 0xFF).to_u8
-            hdr[6] = ((sid >> 16) & 0xFF).to_u8
-            hdr[7] = ((sid >> 8) & 0xFF).to_u8
-            hdr[8] = (sid & 0xFF).to_u8
-
-            @write_mutex.synchronize do
-              @io.write(hdr.to_slice)
-              to_write = chunk_len
-              while to_write > 0
-                seg = segments[seg_idx]
-                avail = seg.size - seg_off
-                if avail == 0
-                  seg_idx += 1
-                  seg_off = 0
-                  next
+            chunk_len = 0
+            locked_write do
+              chunk_len = try_reserve_send_window(stream_id, remaining)
+              if chunk_len == 0
+                @io.flush
+              else
+                is_last = chunk_len == remaining
+                H2Grpc.write_frame_header_unflushed(
+                  @io, FRAME_DATA, end_stream && is_last ? FLAG_END_STREAM : 0_u8, stream_id, chunk_len
+                )
+                to_write = chunk_len
+                while to_write > 0
+                  seg = segments[seg_idx]
+                  take = Math.min(seg.size - seg_off, to_write)
+                  @io.write(seg[seg_off, take]) if take > 0
+                  seg_off += take
+                  to_write -= take
+                  if seg_off == seg.size
+                    seg_idx += 1
+                    seg_off = 0
+                  end
                 end
-                take = Math.min(avail, to_write)
-                @io.write(seg[seg_off, take])
-                seg_off += take
-                to_write -= take
-                if seg_off == seg.size
-                  seg_idx += 1
-                  seg_off = 0
-                end
+                @io.flush if is_last
               end
-              @io.flush if is_last
             end
             remaining -= chunk_len
+            await_send_window(stream_id) if chunk_len == 0
           end
         end
 
@@ -2377,55 +2733,15 @@ module Arrow
           grpc_hdr = uninitialized UInt8[5]
           grpc_hdr[0] = compressed_flag
           IO::ByteFormat::BigEndian.encode(body.size.to_u32, grpc_hdr.to_slice[1, 4])
-          total = 5 + body.size
+          total = H2Grpc.framed_size(body.size)
 
-          # Fast path: reserve chunks and coalesce flush at the end of the message
-          first_chunk = reserve_send_window(stream_id, total)
-          if first_chunk >= 5
-            body_in_first = first_chunk - 5
-            is_last = (body_in_first == body.size)
-            flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
-            @write_mutex.synchronize do
-              H2Grpc.write_frame_two_parts_unflushed(
-                @io, FRAME_DATA, flags, stream_id, grpc_hdr.to_slice, body[0, body_in_first]
-              )
-              @io.flush if is_last
-            end
-            return if is_last
-
-            offset = body_in_first
-            while offset < body.size
-              # Try non-blocking reserve first; flush before blocking if window is exhausted
-              chunk_len = try_reserve_send_window(stream_id, body.size - offset)
-              if chunk_len == 0
-                @write_mutex.synchronize { @io.flush }
-                chunk_len = reserve_send_window(stream_id, body.size - offset)
-              end
-              is_last = (offset + chunk_len) == body.size
-              flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
-              @write_mutex.synchronize do
-                H2Grpc.write_frame_unflushed(@io, FRAME_DATA, flags, stream_id, body[offset, chunk_len])
-                @io.flush if is_last
-              end
-              offset += chunk_len
-            end
-          else
-            # Tiny flow-control window (< 5 bytes): assemble in pooled off-GC buffer
-            BufferPool.with_buffer(total) do |buf|
-              buf.write(grpc_hdr.to_slice)
-              buf.write(body) if body.size > 0
-              framed = buf.to_slice
-              is_last = first_chunk == total
-              flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
-              @write_mutex.synchronize do
-                H2Grpc.write_frame(@io, FRAME_DATA, flags, stream_id, framed[0, first_chunk])
-              end
-              write_data(stream_id, framed[first_chunk..], end_stream: end_stream) unless is_last
-            end
-          end
+          segments = StaticArray[grpc_hdr.to_slice, body]
+          write_segments(stream_id, segments.to_slice, total, end_stream)
         end
 
         private def write_headers_locked(stream_id : UInt32, header_block : Bytes, end_stream : Bool, max_sz : Int32) : Nil
+          # Free the concurrency slot before the peer can observe END_STREAM and reuse it.
+          @fc_mutex.synchronize { @open_streams.delete(stream_id) } if end_stream
           if header_block.size <= max_sz
             flags = FLAG_END_HEADERS | (end_stream ? FLAG_END_STREAM : 0_u8)
             H2Grpc.write_frame_unflushed(@io, FRAME_HEADERS, flags, stream_id, header_block)
@@ -2453,37 +2769,24 @@ module Arrow
         def write_data(stream_id : UInt32, data : Bytes, end_stream : Bool = false) : Nil
           if data.empty?
             flags = end_stream ? FLAG_END_STREAM : 0_u8
-            @write_mutex.synchronize do
+            locked_write do
+              @fc_mutex.synchronize { open_window_locked(stream_id) }
               H2Grpc.write_frame(@io, FRAME_DATA, flags, stream_id, Bytes.empty)
             end
             return
           end
 
-          offset = 0
-          while offset < data.size
-            chunk_len = try_reserve_send_window(stream_id, data.size - offset)
-            if chunk_len == 0
-              @write_mutex.synchronize { @io.flush } if offset > 0
-              chunk_len = reserve_send_window(stream_id, data.size - offset)
-            end
-            is_last = (offset + chunk_len) == data.size
-            flags = (end_stream && is_last) ? FLAG_END_STREAM : 0_u8
-            @write_mutex.synchronize do
-              H2Grpc.write_frame_unflushed(@io, FRAME_DATA, flags, stream_id, data[offset, chunk_len])
-              @io.flush if is_last
-            end
-            offset += chunk_len
-          end
+          segments = StaticArray[data]
+          write_segments(stream_id, segments.to_slice, data.size, end_stream)
         end
 
-        private def try_reserve_send_window_exact(stream_id : UInt32, wanted : Int32) : Bool
+        # Must be called with `@write_mutex` held. Reserves all of `wanted` bytes, sent as frames
+        # of at most `largest_frame` bytes, or nothing.
+        private def try_reserve_send_window_exact(stream_id : UInt32, wanted : Int32 | Int64, largest_frame : Int32 = wanted.to_i32) : Bool
           @fc_mutex.synchronize do
+            return false if largest_frame > @peer_max_frame_size
             return false if @closed.get || @reset_streams.includes?(stream_id)
-            sw = @stream_windows[stream_id]?
-            if sw.nil?
-              sw = @peer_initial_window
-              @stream_windows[stream_id] = sw
-            end
+            return false unless sw = @stream_windows[stream_id]?
             avail = Math.min(@conn_send_window, sw)
             if avail >= wanted.to_i64
               @conn_send_window -= wanted
@@ -2495,17 +2798,10 @@ module Arrow
           end
         end
 
+        # Must be called with `@write_mutex` held. Reserves up to one frame (possibly 0 bytes).
         private def try_reserve_send_window(stream_id : UInt32, wanted : Int32) : Int32
           @fc_mutex.synchronize do
-            raise IO::Error.new("HTTP/2 connection closed") if @closed.get
-            if @reset_streams.includes?(stream_id)
-              raise Error.new("HTTP/2 stream #{stream_id} was reset by peer")
-            end
-            sw = @stream_windows[stream_id]?
-            if sw.nil?
-              sw = @peer_initial_window
-              @stream_windows[stream_id] = sw
-            end
+            sw = open_window_locked(stream_id)
             avail = Math.min(@conn_send_window, sw)
             if avail > 0
               take = Math.min(Math.min(avail, @peer_max_frame_size.to_i64), wanted.to_i64).to_i32
@@ -2518,52 +2814,41 @@ module Arrow
           end
         end
 
-        private def reserve_send_window(stream_id : UInt32, wanted : Int32) : Int32
+        # Returns the send window of `stream_id`. Raises if nothing can be sent on it any more.
+        private def open_window_locked(stream_id : UInt32) : Int64
+          raise IO::Error.new("HTTP/2 connection closed") if @closed.get
+          raise TimeoutError.new("Deadline exceeded") if @expired_streams.includes?(stream_id)
+          if window = @stream_windows[stream_id]?
+            return window
+          end
+          reason = @reset_streams.includes?(stream_id) ? "was reset by peer" : "is closed"
+          raise Error.new("HTTP/2 stream #{stream_id} #{reason}")
+        end
+
+        # Blocks until `stream_id` has send window, or raises once it is reset, the connection
+        # closes, or `write_timeout` elapses.
+        private def await_send_window(stream_id : UInt32) : Nil
           deadline = @write_timeout.try { |t| Time.instant + t }
+          expired = false
 
           loop do
-            wait_ch : Channel(Nil)? = nil
-
-            allocated = @fc_mutex.synchronize do
-              raise IO::Error.new("HTTP/2 connection closed") if @closed.get
-              if @reset_streams.includes?(stream_id)
-                raise Error.new("HTTP/2 stream #{stream_id} was reset by peer")
-              end
-
-              sw = @stream_windows[stream_id]?
-              if sw.nil?
-                sw = @peer_initial_window
-                @stream_windows[stream_id] = sw
-              end
-
-              avail = Math.min(@conn_send_window, sw)
-              if avail > 0
-                take = Math.min(Math.min(avail, @peer_max_frame_size.to_i64), wanted.to_i64).to_i32
-                @conn_send_window -= take
-                @stream_windows[stream_id] = sw - take
-                take
-              else
-                ch = Channel(Nil).new(1)
-                @waiters << ch
-                wait_ch = ch
-                0
-              end
+            ch = Channel(Nil).new(1)
+            ready = @fc_mutex.synchronize do
+              available = Math.min(@conn_send_window, open_window_locked(stream_id)) > 0
+              @waiters << ch unless available || expired
+              available
             end
+            return if ready
+            raise IO::TimeoutError.new("Timed out waiting for HTTP/2 flow-control WINDOW_UPDATE") if expired
 
-            return allocated if allocated > 0
-
-            ch = wait_ch.not_nil!
             if dl = deadline
-              rem = dl - Time.instant
-              if rem <= Time::Span.zero
-                remove_waiter(ch)
-                raise IO::TimeoutError.new("Timed out waiting for HTTP/2 flow-control WINDOW_UPDATE")
-              end
+              # On expiry, re-check the window once: it may have been replenished while this
+              # fiber was waiting to be scheduled.
               select
               when ch.receive?
-              when timeout(rem)
+              when timeout(Math.max(dl - Time.instant, Time::Span.zero))
                 remove_waiter(ch)
-                raise IO::TimeoutError.new("Timed out waiting for HTTP/2 flow-control WINDOW_UPDATE")
+                expired = true
               end
             else
               ch.receive?
@@ -2592,6 +2877,9 @@ module Arrow
       class GrpcMessageDecoder
         property? gzip : Bool
         property encoding : String?
+        # Whether `#push_and_each_pooled_message` yields compressed messages as they are, for
+        # `#decompress` later on.
+        property? deferred = false
         getter max_message_bytes : Int32
         getter max_decompressed_bytes : Int32
 
@@ -2627,6 +2915,11 @@ module Arrow
             @pending_read_pos = 0
             BufferPool.checkin(p)
           end
+        end
+
+        # Bytes buffered for a message that is not complete yet.
+        def partial_bytes : Int32
+          (@asm_native.try(&.size) || 0) + (@pending_native.try { |b| b.size - @pending_read_pos } || 0)
         end
 
         def push(chunk : Bytes) : Nil
@@ -2673,7 +2966,7 @@ module Arrow
               compressed = cur[0]
               raw_len = IO::ByteFormat::BigEndian.decode(UInt32, cur[1, 4])
               if raw_len > @max_message_bytes.to_u32
-                raise Error.new(
+                raise MessageTooLargeError.new(
                   "gRPC message length #{raw_len} exceeds max_message_bytes (#{@max_message_bytes})"
                 )
               end
@@ -2711,13 +3004,11 @@ module Arrow
         end
 
         private def build_pooled_message(body_slice : Bytes, compressed : UInt8) : PooledMessage
+          return PooledMessage.empty if body_slice.empty? && compressed <= 1_u8
           if compressed == 0_u8
-            return PooledMessage.empty if body_slice.empty?
-            out_buf = BufferPool.checkout(body_slice.size)
-            out_buf.write(body_slice)
-            PooledMessage.new(out_buf, 0, body_slice.size)
+            PooledMessage.copy(body_slice)
           elsif compressed == 1_u8
-            decompress_into_pooled_message(body_slice)
+            deferred? ? PooledMessage.copy(body_slice, message_encoding) : decompress_into_pooled_message(body_slice, message_encoding)
           else
             raise Error.new("Invalid gRPC compression flag: #{compressed}")
           end
@@ -2729,12 +3020,19 @@ module Arrow
               BufferPool.checkin(abuf)
               return PooledMessage.empty
             end
-            PooledMessage.new(abuf, 0, abuf.size)
+            PooledMessage.take(abuf)
           elsif compressed == 1_u8
+            keep = false
             begin
-              decompress_into_pooled_message(abuf.to_slice)
+              encoding = message_encoding
+              if deferred?
+                keep = true
+                PooledMessage.take(abuf, encoding)
+              else
+                decompress_into_pooled_message(abuf.to_slice, encoding)
+              end
             ensure
-              BufferPool.checkin(abuf)
+              BufferPool.checkin(abuf) unless keep
             end
           else
             BufferPool.checkin(abuf)
@@ -2742,29 +3040,38 @@ module Arrow
           end
         end
 
-        private def decompress_into_pooled_message(payload : Bytes) : PooledMessage
-          return PooledMessage.empty if payload.empty?
-          enc = @encoding || (@gzip ? "gzip" : nil)
+        private def message_encoding : String
+          case @encoding || (@gzip ? "gzip" : nil)
+          when "gzip" then "gzip"
+          when "zstd" then "zstd"
+          else             raise UnsupportedError.new("Compressed gRPC message received without gzip or zstd encoding enabled")
+          end
+        end
+
+        # Returns the contents of a message received while `#deferred?`, which it releases. Any
+        # fiber may call this.
+        def decompress(message : PooledMessage) : PooledMessage
+          return message unless encoding = message.encoding
+          begin
+            decompress_into_pooled_message(message.bytes, encoding)
+          ensure
+            message.release
+          end
+        end
+
+        private def decompress_into_pooled_message(payload : Bytes, encoding : String) : PooledMessage
           out_buf = BufferPool.checkout
           begin
-            case enc
-            when "gzip"
+            if encoding == "gzip"
               Gzip.decompress_into(payload, out_buf, @max_decompressed_bytes)
-            when "zstd"
+            else
               Zstd.decompress_into(payload, out_buf, @max_decompressed_bytes)
-            else
-              raise UnsupportedError.new("Compressed gRPC message received without gzip or zstd encoding enabled")
-            end
-            if out_buf.empty?
-              BufferPool.checkin(out_buf)
-              PooledMessage.empty
-            else
-              PooledMessage.new(out_buf, 0, out_buf.size)
             end
           rescue ex
             BufferPool.checkin(out_buf)
             raise ex
           end
+          PooledMessage.take(out_buf)
         end
 
         private def drain_pending_pooled(& : PooledMessage ->) : Nil
@@ -2777,7 +3084,7 @@ module Arrow
             compressed = raw[@pending_read_pos]
             raw_len = IO::ByteFormat::BigEndian.decode(UInt32, raw[@pending_read_pos + 1, 4])
             if raw_len > @max_message_bytes.to_u32
-              raise Error.new(
+              raise MessageTooLargeError.new(
                 "gRPC message length #{raw_len} exceeds max_message_bytes (#{@max_message_bytes})"
               )
             end
@@ -2844,7 +3151,7 @@ module Arrow
               compressed = cur[0]
               raw_len = IO::ByteFormat::BigEndian.decode(UInt32, cur[1, 4])
               if raw_len > @max_message_bytes.to_u32
-                raise Error.new(
+                raise MessageTooLargeError.new(
                   "gRPC message length #{raw_len} exceeds max_message_bytes (#{@max_message_bytes})"
                 )
               end
@@ -2903,7 +3210,7 @@ module Arrow
             compressed = raw[@read_pos]
             raw_len = IO::ByteFormat::BigEndian.decode(UInt32, raw[@read_pos + 1, 4])
             if raw_len > @max_message_bytes.to_u32
-              raise Error.new(
+              raise MessageTooLargeError.new(
                 "gRPC message length #{raw_len} exceeds max_message_bytes (#{@max_message_bytes})"
               )
             end

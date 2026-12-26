@@ -1027,7 +1027,7 @@ describe "Arrow Flight HTTP/2 gRPC Server & Client" do
           service.register_action("hang") do |_|
             select
             when hang_gate.receive?
-            when timeout(500.milliseconds)
+            when timeout(10.seconds)
             end
             [Arrow::Flight::ActionResult.new("late".to_slice)]
           end
@@ -1049,7 +1049,9 @@ describe "Arrow Flight HTTP/2 gRPC Server & Client" do
           fpool = Arrow::Flight::FlightClientPool.new(
             max_per_endpoint: 2,
             max_streams_per_conn: 64,
-            read_timeout: 80.milliseconds,
+            # Generous relative to the 30 ms "medium" action: on starved CI hosts that sleep alone
+            # was measured to take up to 150 ms.
+            read_timeout: 1.second,
             idle_timeout: 10.seconds,
           )
           begin
