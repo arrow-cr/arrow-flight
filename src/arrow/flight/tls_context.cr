@@ -9,14 +9,30 @@ module Arrow
       SSL_CTRL_CHAIN_CERT = 89
 
       fun bio_new_mem_buf = BIO_new_mem_buf(data : UInt8*, len : LibC::Int) : LibCrypto::Bio*
-      fun pem_read_bio_x509 = PEM_read_bio_X509(bio : LibCrypto::Bio*, x : Void*, callback : PasswordCallback, data : Void*) : LibCrypto::X509
-      fun pem_read_bio_private_key = PEM_read_bio_PrivateKey(bio : LibCrypto::Bio*, x : Void*, callback : PasswordCallback, data : Void*) : Void*
-      fun evp_pkey_free = EVP_PKEY_free(key : Void*) : Void
+      fun pem_read_bio_x509 = PEM_read_bio_X509(bio : LibCrypto::Bio*, x : LibCrypto::X509*, callback : PasswordCallback, data : Void*) : LibCrypto::X509
       fun x509_store_new = X509_STORE_new : LibCrypto::X509_STORE
       fun ssl_ctx_set_cert_store = SSL_CTX_set_cert_store(ctx : LibSSL::SSLContext, store : LibCrypto::X509_STORE) : Void
       fun ssl_ctx_use_certificate = SSL_CTX_use_certificate(ctx : LibSSL::SSLContext, cert : LibCrypto::X509) : LibC::Int
       fun ssl_ctx_use_private_key = SSL_CTX_use_PrivateKey(ctx : LibSSL::SSLContext, key : Void*) : LibC::Int
       fun ssl_ctx_check_private_key = SSL_CTX_check_private_key(ctx : LibSSL::SSLContext) : LibC::Int
+    end
+
+    # A C function can be bound more than once only with the same types. The `openssl_ext` shard,
+    # which `nats` depends on, has a type of its own for keys. It may be required after this
+    # file, so what to bind can only be decided once everything is.
+    macro finished
+      # :nodoc:
+      lib LibFlightTls
+        {% if LibCrypto.has_constant?("EvpPKey") %}
+          alias PrivateKey = LibCrypto::EvpPKey
+        {% else %}
+          alias PrivateKey = Void
+        {% end %}
+
+        # In a macro, a literal `fun` would need an `end`
+        {{ "fun".id }} pem_read_bio_private_key = PEM_read_bio_PrivateKey(bio : LibCrypto::Bio*, x : PrivateKey**, callback : PasswordCallback, data : Void*) : PrivateKey*
+        {{ "fun".id }} evp_pkey_free = EVP_PKEY_free(key : PrivateKey*)
+      end
     end
 
     # Creates TLS contexts from certificates and keys held in memory.

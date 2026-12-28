@@ -2,6 +2,10 @@
 
 All notable changes to `arrow-flight` are documented in this file.
 
+## v1.0.3
+
+- Fix compiling programs that also use the `openssl_ext` shard, such as through `nats` (2026-12-28)
+
 ## v1.0.2
 
 - Release v1.0.2: pin internal arrow-cr deps (~> 1.0.2) and fix Opus 5.6 review findings (2026-12-26)
