@@ -1,4 +1,6 @@
-require "c/fcntl"
+{% unless flag?(:win32) %}
+  require "c/fcntl"
+{% end %}
 require "socket"
 require "sync"
 
